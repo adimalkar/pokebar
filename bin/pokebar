@@ -5,13 +5,13 @@ Author: Aditya Malkar (https://github.com/adimalkar)
 License: MIT
 """
 
-import sys
-import os
-import re
-import shutil
-import random
-import subprocess
 import glob
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
 
 GEN1_POKEMON = [
     "bulbasaur", "ivysaur", "venusaur", "charmander", "charmeleon", "charizard",
@@ -210,74 +210,355 @@ def get_status():
         print("No active Pokémon configured yet. Run 'pokebar set pikachu'.")
         return None
 
-def get_waybar_position():
-    cfg_candidates = [
-        os.path.expanduser("~/.config/waybar/config"),
-        os.path.expanduser("~/.config/waybar/config.jsonc"),
+WAYBAR_GROUPS = ("modules-left", "modules-center", "modules-right")
+WAYBAR_POKE_MODULES = ("image#pokemon", "image#pikachu")
+
+
+def get_waybar_config_candidates():
+    """Return candidate Waybar config file paths honoring XDG_CONFIG_HOME."""
+    xdg_config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+        os.path.expanduser("~"), ".config"
+    )
+    waybar_dir = os.path.join(xdg_config, "waybar")
+    return [
+        os.path.join(waybar_dir, "config"),
+        os.path.join(waybar_dir, "config.jsonc"),
     ]
-    for p in cfg_candidates:
-        if os.path.exists(p):
+
+
+def _skip_ws_and_comments(text, pos):
+    """Advance index past JSONC whitespace and // or /* */ comments."""
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch in " \t\r\n":
+            pos += 1
+        elif text.startswith("//", pos):
+            nl = text.find("\n", pos + 2)
+            pos = n if nl == -1 else nl + 1
+        elif text.startswith("/*", pos):
+            end = text.find("*/", pos + 2)
+            pos = n if end == -1 else end + 2
+        else:
+            break
+    return pos
+
+
+def _read_json_string(text, pos):
+    """Read a JSON string starting at opening quote `pos`, returning (value, end_pos)."""
+    n = len(text)
+    i = pos + 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+        elif ch == '"':
+            end = i + 1
+            try:
+                return json.loads(text[pos:end]), end
+            except json.JSONDecodeError:
+                return text[pos + 1 : i], end
+        else:
+            i += 1
+    return text[pos + 1 :], n
+
+
+def _find_matching_bracket(text, open_pos):
+    """Return index of the matching ']' for '[' at `open_pos`, or -1 if unclosed."""
+    n = len(text)
+    depth = 0
+    i = open_pos
+    while i < n:
+        i = _skip_ws_and_comments(text, i)
+        if i >= n:
+            break
+        ch = text[i]
+        if ch == '"':
+            _, i = _read_json_string(text, i)
+        elif ch == "[":
+            depth += 1
+            i += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return i
+            i += 1
+        else:
+            i += 1
+    return -1
+
+
+def _find_waybar_module_arrays(content):
+    """Locate (group_name, arr_start, arr_end) spans for Waybar module arrays."""
+    arrays = []
+    n = len(content)
+    i = 0
+    while i < n:
+        i = _skip_ws_and_comments(content, i)
+        if i >= n:
+            break
+        if content[i] == '"':
+            key, end_pos = _read_json_string(content, i)
+            if key in WAYBAR_GROUPS:
+                colon_pos = _skip_ws_and_comments(content, end_pos)
+                if colon_pos < n and content[colon_pos] == ":":
+                    val_pos = _skip_ws_and_comments(content, colon_pos + 1)
+                    if val_pos < n and content[val_pos] == "[":
+                        arr_end = _find_matching_bracket(content, val_pos)
+                        if arr_end != -1:
+                            arrays.append((key, val_pos, arr_end))
+                            i = arr_end + 1
+                            continue
+            i = end_pos
+        else:
+            i += 1
+    return arrays
+
+
+def _parse_array_items(content, arr_start, arr_end):
+    """Parse elements inside `[arr_start:arr_end+1]` as (val, start, end, comma_pos)."""
+    items = []
+    i = arr_start + 1
+    while i < arr_end:
+        i = _skip_ws_and_comments(content, i)
+        if i >= arr_end:
+            break
+        if content[i] == ",":
+            i += 1
+            continue
+        item_start = i
+        if content[i] == '"':
+            val, item_end = _read_json_string(content, i)
+        elif content[i] in "[{":
+            open_ch = content[i]
+            close_ch = "]" if open_ch == "[" else "}"
+            depth = 0
+            j = i
+            while j < arr_end:
+                j = _skip_ws_and_comments(content, j)
+                if j >= arr_end:
+                    break
+                if content[j] == '"':
+                    _, j = _read_json_string(content, j)
+                elif content[j] == open_ch:
+                    depth += 1
+                    j += 1
+                elif content[j] == close_ch:
+                    depth -= 1
+                    j += 1
+                    if depth == 0:
+                        break
+                else:
+                    j += 1
+            val, item_end = None, j
+        else:
+            j = i
+            while j < arr_end and content[j] not in ", \t\r\n":
+                j += 1
+            val, item_end = None, j
+
+        comma_search = _skip_ws_and_comments(content, item_end)
+        comma_pos = (
+            comma_search
+            if comma_search < arr_end and content[comma_search] == ","
+            else None
+        )
+        items.append((val, item_start, item_end, comma_pos))
+        i = (comma_pos + 1) if comma_pos is not None else item_end
+    return items
+
+
+def _remove_array_item(content, items, idx):
+    """Remove item `idx` from `content` cleanly without leaving invalid commas."""
+    _, item_start, item_end, comma_pos = items[idx]
+    prev_comma = items[idx - 1][3] if idx > 0 else None
+
+    line_start = content.rfind("\n", 0, item_start) + 1
+    only_item_on_line_before = content[line_start:item_start].strip(" \t") == ""
+
+    if comma_pos is not None:
+        nl = content.find("\n", comma_pos + 1)
+        if (
+            only_item_on_line_before
+            and nl != -1
+            and "\n" not in content[item_end:comma_pos]
+            and content[comma_pos + 1 : nl].strip(" \t\r") == ""
+        ):
+            return content[:line_start] + content[nl + 1 :]
+        del_end = comma_pos + 1
+        while del_end < len(content) and content[del_end] in " \t":
+            del_end += 1
+        return content[:item_start] + content[del_end:]
+
+    nl = content.find("\n", item_end)
+    if (
+        only_item_on_line_before
+        and nl != -1
+        and content[item_end:nl].strip(" \t\r") == ""
+    ):
+        updated = content[:line_start] + content[nl + 1 :]
+        if prev_comma is not None:
+            updated = updated[:prev_comma] + updated[prev_comma + 1 :]
+        return updated
+
+    if prev_comma is not None and "\n" not in content[prev_comma:item_start]:
+        return content[:prev_comma] + content[item_end:]
+
+    updated = content[:item_start] + content[item_end:]
+    if prev_comma is not None:
+        updated = updated[:prev_comma] + updated[prev_comma + 1 :]
+    return updated
+
+
+def find_waybar_position(content):
+    """Return the Waybar module group containing PokeBar, or None."""
+    for group, arr_start, arr_end in _find_waybar_module_arrays(content):
+        items = _parse_array_items(content, arr_start, arr_end)
+        if any(val in WAYBAR_POKE_MODULES for val, _, _, _ in items):
+            return group
+    return None
+
+
+def _detect_empty_array_indent(content, arr_start, arr_end):
+    """Choose indentation for inserting into an empty multiline array."""
+    close_line_start = content.rfind("\n", arr_start, arr_end) + 1
+    close_indent = content[close_line_start:arr_end]
+    if close_indent and all(c == " " for c in close_indent):
+        return close_indent + ("  " if len(close_indent) == 2 else "    ")
+    if close_indent:
+        return close_indent + "\t"
+    return "\t"
+
+
+def patch_waybar_config(content, group_target, module_name="image#pokemon"):
+    """Move or insert `module_name` at the start of `group_target` in Waybar config."""
+    if not any(group == group_target for group, _, _ in _find_waybar_module_arrays(content)):
+        raise ValueError(f"Could not find '{group_target}' array")
+
+    while True:
+        removed = False
+        for _, arr_start, arr_end in _find_waybar_module_arrays(content):
+            items = _parse_array_items(content, arr_start, arr_end)
+            for idx, (val, _, _, _) in enumerate(items):
+                if val in WAYBAR_POKE_MODULES:
+                    content = _remove_array_item(content, items, idx)
+                    removed = True
+                    break
+            if removed:
+                break
+        if not removed:
+            break
+
+    for group, arr_start, arr_end in _find_waybar_module_arrays(content):
+        if group != group_target:
+            continue
+        items = _parse_array_items(content, arr_start, arr_end)
+        if items:
+            first_start = items[0][1]
+            if "\n" in content[arr_start:first_start]:
+                line_start = content.rfind("\n", arr_start, first_start) + 1
+                indent = content[line_start:first_start]
+                if indent.strip(" \t") == "":
+                    return (
+                        content[:line_start]
+                        + f'{indent}"{module_name}",\n'
+                        + content[line_start:]
+                    )
+            return content[:first_start] + f'"{module_name}", ' + content[first_start:]
+
+        if "\n" in content[arr_start:arr_end]:
+            item_indent = _detect_empty_array_indent(content, arr_start, arr_end)
+            first_nl = content.find("\n", arr_start, arr_end)
+            insert_at = first_nl + 1
+            return (
+                content[:insert_at]
+                + f'{item_indent}"{module_name}"\n'
+                + content[insert_at:]
+            )
+        return content[: arr_start + 1] + f'"{module_name}"' + content[arr_end:]
+
+    raise ValueError(f"Could not find '{group_target}' array")
+
+
+def get_waybar_position(config_path=None):
+    """Detect which Waybar module group currently holds PokeBar."""
+    candidates = [config_path] if config_path else get_waybar_config_candidates()
+    for p in candidates:
+        if p and os.path.exists(p):
             real_path = os.path.realpath(p)
             try:
-                with open(real_path) as f:
+                with open(real_path, encoding="utf-8") as f:
                     content = f.read()
-                for group in ["modules-left", "modules-center", "modules-right"]:
-                    pattern = rf'"{group}"\s*:\s*\[([^\]]*)\]'
-                    m = re.search(pattern, content, re.DOTALL)
-                    if m and ("image#pokemon" in m.group(1) or "image#pikachu" in m.group(1)):
-                        return group, real_path
-            except Exception:
+                group = find_waybar_position(content)
+                if group:
+                    return group, real_path
+            except OSError:
                 pass
     return None, None
 
-def set_waybar_position(pos):
+
+def _resolve_waybar_config_file(group_target, config_path=None):
+    """Pick the Waybar config file to update for `group_target`."""
+    if config_path is not None:
+        return os.path.realpath(config_path) if os.path.exists(config_path) else None
+
+    _, active_path = get_waybar_position()
+    if active_path:
+        return active_path
+
+    first_existing = None
+    for p in get_waybar_config_candidates():
+        if os.path.exists(p):
+            real_path = os.path.realpath(p)
+            if first_existing is None:
+                first_existing = real_path
+            try:
+                with open(real_path, encoding="utf-8") as f:
+                    content = f.read()
+                if any(g == group_target for g, _, _ in _find_waybar_module_arrays(content)):
+                    return real_path
+            except OSError:
+                pass
+    return first_existing
+
+
+def set_waybar_position(pos, config_path=None, reload_waybar=True):
+    """Move the PokeBar Waybar module to `pos` (left, center, or right)."""
     pos = pos.lower().strip()
     mapping = {
         "left": "modules-left",
         "center": "modules-center",
         "centre": "modules-center",
-        "right": "modules-right"
+        "right": "modules-right",
     }
     if pos not in mapping:
         print(f"Error: Unknown position '{pos}'. Choose 'left', 'center', or 'right'.")
         sys.exit(1)
 
     group_target = mapping[pos]
-    cfg_candidates = [
-        os.path.expanduser("~/.config/waybar/config"),
-        os.path.expanduser("~/.config/waybar/config.jsonc"),
-    ]
-    target_file = None
-    for p in cfg_candidates:
-        if os.path.exists(p):
-            target_file = os.path.realpath(p)
-            break
+    target_file = _resolve_waybar_config_file(group_target, config_path=config_path)
 
     if not target_file:
         print("Error: Could not locate ~/.config/waybar/config or config.jsonc")
         sys.exit(1)
 
-    with open(target_file, "r") as f:
+    with open(target_file, encoding="utf-8") as f:
         content = f.read()
 
-    # Remove existing references from all module arrays
-    content = re.sub(r'[\t ]*"image#(?:pokemon|pikachu)"\s*,\s*\n?', '', content)
-
-    # Insert into requested group at the start
-    pattern = rf'("{group_target}"\s*:\s*\[\s*\n)'
-    if not re.search(pattern, content):
+    try:
+        new_content = patch_waybar_config(content, group_target)
+    except ValueError:
         print(f"Error: Could not find '{group_target}' array in {target_file}")
         sys.exit(1)
 
-    replacement = rf'\g<1>\t"image#pokemon",\n'
-    new_content = re.sub(pattern, replacement, content, count=1)
-
-    with open(target_file, "w") as f:
+    with open(target_file, "w", encoding="utf-8") as f:
         f.write(new_content)
 
     print(f"✓ Moved Pokémon module to '{group_target}' in {target_file}")
-    if shutil.which("waybar"):
-        subprocess.run(["pkill", "-SIGUSR2", "waybar"], stderr=subprocess.DEVNULL)
+    if reload_waybar and shutil.which("waybar"):
+        subprocess.run(
+            ["pkill", "-SIGUSR2", "waybar"], stderr=subprocess.DEVNULL, check=False
+        )
         print("✓ Reloaded Waybar successfully!")
 
 def list_pokemon():
