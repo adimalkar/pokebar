@@ -1,0 +1,297 @@
+"""Unit tests for the C frame cycler in scripts/pokecycle.c."""
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+POKECYCLE_SRC = REPO_ROOT / "scripts" / "pokecycle.c"
+POKEBAR_BIN = REPO_ROOT / "bin" / "pokebar"
+
+
+@pytest.fixture(scope="module")
+def pokecycle_bin(tmp_path_factory):
+    """Compile scripts/pokecycle.c once into a temporary test binary."""
+    compiler = shutil.which("gcc") or shutil.which("clang")
+    if not compiler:
+        pytest.skip("C compiler (gcc/clang) not available")
+
+    out_dir = tmp_path_factory.mktemp("pokecycle_build")
+    binary = out_dir / "pokecycle"
+    res = subprocess.run(
+        [
+            compiler,
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-O3",
+            str(POKECYCLE_SRC),
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"Compilation failed:\n{res.stderr}"
+    assert res.stderr == "", f"Unexpected compiler warnings:\n{res.stderr}"
+    return binary
+
+
+def run_cycler(binary, *, env_overrides):
+    """Execute the compiled pokecycle binary with isolated environment."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    env.update(env_overrides)
+    res = subprocess.run(
+        [str(binary)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+class TestPokecycleFrameStepping:
+    def test_starts_at_frame_zero_and_wraps(self, pokecycle_bin, tmp_path):
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        (current_dir / "meta.txt").write_text("4\n", encoding="utf-8")
+        state_file = tmp_path / "state"
+
+        env = {
+            "POKEBAR_CURRENT_DIR": str(current_dir),
+            "POKEBAR_STATE_FILE": str(state_file),
+        }
+
+        outputs = [run_cycler(pokecycle_bin, env_overrides=env) for _ in range(6)]
+        assert outputs == [
+            f"{current_dir}/frame_0.png",
+            f"{current_dir}/frame_1.png",
+            f"{current_dir}/frame_2.png",
+            f"{current_dir}/frame_3.png",
+            f"{current_dir}/frame_0.png",
+            f"{current_dir}/frame_1.png",
+        ]
+        assert state_file.read_text(encoding="utf-8") == "2\n"
+
+    def test_single_frame_sprite(self, pokecycle_bin, tmp_path):
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        (current_dir / "meta.txt").write_text("1\n", encoding="utf-8")
+        state_file = tmp_path / "state"
+
+        env = {
+            "POKEBAR_CURRENT_DIR": str(current_dir),
+            "POKEBAR_STATE_FILE": str(state_file),
+        }
+
+        for _ in range(3):
+            assert run_cycler(pokecycle_bin, env_overrides=env) == (
+                f"{current_dir}/frame_0.png"
+            )
+        assert state_file.read_text(encoding="utf-8") == "0\n"
+
+    def test_truncates_state_file_when_digit_count_shrinks(
+        self, pokecycle_bin, tmp_path
+    ):
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        (current_dir / "meta.txt").write_text("12\n", encoding="utf-8")
+        state_file = tmp_path / "state"
+        state_file.write_text("10\n", encoding="utf-8")
+
+        env = {
+            "POKEBAR_CURRENT_DIR": str(current_dir),
+            "POKEBAR_STATE_FILE": str(state_file),
+        }
+
+        assert run_cycler(pokecycle_bin, env_overrides=env) == (
+            f"{current_dir}/frame_10.png"
+        )
+        assert state_file.read_text(encoding="utf-8") == "11\n"
+
+        assert run_cycler(pokecycle_bin, env_overrides=env) == (
+            f"{current_dir}/frame_11.png"
+        )
+        assert state_file.read_text(encoding="utf-8") == "0\n"
+
+        assert run_cycler(pokecycle_bin, env_overrides=env) == (
+            f"{current_dir}/frame_0.png"
+        )
+        assert state_file.read_text(encoding="utf-8") == "1\n"
+
+    def test_clamps_out_of_range_state_when_sprite_shrinks(
+        self, pokecycle_bin, tmp_path
+    ):
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        (current_dir / "meta.txt").write_text("4\n", encoding="utf-8")
+        state_file = tmp_path / "state"
+        state_file.write_text("17\n", encoding="utf-8")
+
+        env = {
+            "POKEBAR_CURRENT_DIR": str(current_dir),
+            "POKEBAR_STATE_FILE": str(state_file),
+        }
+
+        assert run_cycler(pokecycle_bin, env_overrides=env) == (
+            f"{current_dir}/frame_1.png"
+        )
+        assert state_file.read_text(encoding="utf-8") == "2\n"
+
+    @pytest.mark.parametrize("bad_state", ["-5\n", "garbage\n", ""])
+    def test_recovers_from_invalid_state_file(
+        self, pokecycle_bin, tmp_path, bad_state
+    ):
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        (current_dir / "meta.txt").write_text("4\n", encoding="utf-8")
+        state_file = tmp_path / "state"
+        state_file.write_text(bad_state, encoding="utf-8")
+
+        env = {
+            "POKEBAR_CURRENT_DIR": str(current_dir),
+            "POKEBAR_STATE_FILE": str(state_file),
+        }
+
+        assert run_cycler(pokecycle_bin, env_overrides=env) == (
+            f"{current_dir}/frame_0.png"
+        )
+        assert state_file.read_text(encoding="utf-8") == "1\n"
+
+
+class TestPokecycleDirectoryAndMetaResolution:
+    def test_pokebar_dir_and_precedence_and_trailing_slashes(
+        self, pokecycle_bin, tmp_path
+    ):
+        pb_dir = tmp_path / "pb"
+        pb_current = pb_dir / "current"
+        pb_current.mkdir(parents=True)
+        (pb_current / "meta.txt").write_text("2\n", encoding="utf-8")
+
+        override_current = tmp_path / "override_current"
+        override_current.mkdir()
+        (override_current / "meta.txt").write_text("3\n", encoding="utf-8")
+
+        home_dir = tmp_path / "home"
+        home_current = home_dir / ".config" / "pokebar" / "current"
+        home_current.mkdir(parents=True)
+        (home_current / "meta.txt").write_text("5\n", encoding="utf-8")
+
+        state_file = tmp_path / "state"
+
+        # 1. POKEBAR_DIR used when POKEBAR_CURRENT_DIR is absent
+        out_pb = run_cycler(
+            pokecycle_bin,
+            env_overrides={
+                "HOME": str(home_dir),
+                "POKEBAR_DIR": f"{pb_dir}/",
+                "POKEBAR_STATE_FILE": str(state_file),
+            },
+        )
+        assert out_pb == f"{pb_current}/frame_0.png"
+
+        # 2. POKEBAR_CURRENT_DIR takes precedence over POKEBAR_DIR
+        out_override = run_cycler(
+            pokecycle_bin,
+            env_overrides={
+                "HOME": str(home_dir),
+                "POKEBAR_DIR": str(pb_dir),
+                "POKEBAR_CURRENT_DIR": f"{override_current}//",
+                "POKEBAR_STATE_FILE": str(state_file),
+            },
+        )
+        assert out_override == f"{override_current}/frame_1.png"
+
+        # 3. HOME/.config/pokebar/current used when both overrides are unset
+        out_home = run_cycler(
+            pokecycle_bin,
+            env_overrides={
+                "HOME": str(home_dir),
+                "POKEBAR_STATE_FILE": str(state_file),
+            },
+        )
+        assert out_home == f"{home_current}/frame_2.png"
+
+    @pytest.mark.parametrize("meta_content", [None, "", "0\n", "-3\n", "abc\n"])
+    def test_counts_frames_when_meta_missing_or_invalid(
+        self, pokecycle_bin, tmp_path, meta_content
+    ):
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        for idx in range(3):
+            (current_dir / f"frame_{idx}.png").write_bytes(b"png")
+        if meta_content is not None:
+            (current_dir / "meta.txt").write_text(meta_content, encoding="utf-8")
+
+        state_file = tmp_path / "state"
+        env = {
+            "POKEBAR_CURRENT_DIR": str(current_dir),
+            "POKEBAR_STATE_FILE": str(state_file),
+        }
+
+        outputs = [run_cycler(pokecycle_bin, env_overrides=env) for _ in range(4)]
+        assert outputs == [
+            f"{current_dir}/frame_0.png",
+            f"{current_dir}/frame_1.png",
+            f"{current_dir}/frame_2.png",
+            f"{current_dir}/frame_0.png",
+        ]
+
+    def test_falls_back_to_four_frames_when_no_meta_or_frames(
+        self, pokecycle_bin, tmp_path
+    ):
+        current_dir = tmp_path / "empty_current"
+        current_dir.mkdir()
+        state_file = tmp_path / "state"
+        env = {
+            "POKEBAR_CURRENT_DIR": str(current_dir),
+            "POKEBAR_STATE_FILE": str(state_file),
+        }
+
+        outputs = [run_cycler(pokecycle_bin, env_overrides=env) for _ in range(5)]
+        assert outputs == [
+            f"{current_dir}/frame_0.png",
+            f"{current_dir}/frame_1.png",
+            f"{current_dir}/frame_2.png",
+            f"{current_dir}/frame_3.png",
+            f"{current_dir}/frame_0.png",
+        ]
+
+    def test_interoperates_with_pokebar_cli(self, pokecycle_bin, tmp_path):
+        pokebar_dir = tmp_path / "pokebar_cfg"
+        state_file = tmp_path / "state"
+        cli_env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "POKEBAR_DIR": str(pokebar_dir),
+        }
+        subprocess.run(
+            [sys.executable, str(POKEBAR_BIN), "set", "pikachu-run"],
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        cycler_env = {
+            "POKEBAR_DIR": str(pokebar_dir),
+            "POKEBAR_STATE_FILE": str(state_file),
+        }
+        outputs = [
+            run_cycler(pokecycle_bin, env_overrides=cycler_env) for _ in range(5)
+        ]
+        expected_dir = pokebar_dir / "current"
+        assert outputs == [
+            f"{expected_dir}/frame_0.png",
+            f"{expected_dir}/frame_1.png",
+            f"{expected_dir}/frame_2.png",
+            f"{expected_dir}/frame_3.png",
+            f"{expected_dir}/frame_0.png",
+        ]
