@@ -1,31 +1,109 @@
 #!/usr/bin/env bash
-# pokecycle.sh - POSIX shell fallback frame cycler for PokeBar
+# pokecycle.sh - Shell fallback frame cycler for PokeBar
 # Author: Aditya Malkar (https://github.com/adimalkar)
 # License: MIT
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SOURCE_PATH="${BASH_SOURCE[0]}"
+SCRIPT_DIR="$(cd "$(dirname "$SOURCE_PATH")" && pwd)"
 BIN="$SCRIPT_DIR/pokecycle"
 
-# Use compiled C binary if present for peak performance (~0.2ms)
-if [ -x "$BIN" ]; then
+# Use compiled C binary if present (and not a symlink/hardlink to this script)
+if [ -x "$BIN" ] && [ ! "$BIN" -ef "$SOURCE_PATH" ]; then
     exec "$BIN"
 fi
 
-CURRENT_DIR="${POKEBAR_CURRENT_DIR:-$HOME/.config/pokebar/current}"
-STATE_FILE="/dev/shm/pokebar_idx"
-[ ! -d "/dev/shm" ] && STATE_FILE="/tmp/pokebar_idx"
+strip_trailing_slashes() {
+    local p="$1"
+    while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do
+        p="${p%/}"
+    done
+    printf '%s' "$p"
+}
 
-TOTAL=4
-if [ -f "$CURRENT_DIR/meta.txt" ]; then
-    TOTAL=$(cat "$CURRENT_DIR/meta.txt" 2>/dev/null)
-    [ -z "$TOTAL" ] && TOTAL=4
+read_nonneg_int() {
+    local file="$1"
+    local raw=""
+    [ -r "$file" ] || return 1
+    IFS= read -r raw < "$file" || true
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    [[ "$raw" =~ ^[0-9]+$ ]] || return 1
+
+    # Strip leading zeros to avoid octal parsing and overflow before bounds check
+    raw="${raw#"${raw%%[!0]*}"}"
+    [ -z "$raw" ] && raw="0"
+    if [ "${#raw}" -gt 10 ] || [ "$((10#$raw))" -gt 2147483647 ]; then
+        return 1
+    fi
+    printf '%s' "$((10#$raw))"
+}
+
+HOME_DIR="${HOME:-/tmp}"
+if [ -n "${POKEBAR_CURRENT_DIR:-}" ]; then
+    CURRENT_DIR="$(strip_trailing_slashes "$POKEBAR_CURRENT_DIR")"
+elif [ -n "${POKEBAR_DIR:-}" ]; then
+    PB_DIR="$(strip_trailing_slashes "$POKEBAR_DIR")"
+    if [ "$PB_DIR" = "/" ]; then
+        CURRENT_DIR="/current"
+    else
+        CURRENT_DIR="${PB_DIR}/current"
+    fi
+else
+    HOME_CLEAN="$(strip_trailing_slashes "$HOME_DIR")"
+    if [ "$HOME_CLEAN" = "/" ]; then
+        CURRENT_DIR="/.config/pokebar/current"
+    else
+        CURRENT_DIR="${HOME_CLEAN}/.config/pokebar/current"
+    fi
+fi
+
+DIR_PREFIX="$CURRENT_DIR"
+[ "$DIR_PREFIX" = "/" ] && DIR_PREFIX=""
+
+TOTAL=0
+if meta_val="$(read_nonneg_int "${DIR_PREFIX}/meta.txt")" && [ "$meta_val" -gt 0 ]; then
+    TOTAL="$meta_val"
+else
+    counted=0
+    while [ "$counted" -lt 4096 ]; do
+        [ -e "${DIR_PREFIX}/frame_${counted}.png" ] || break
+        counted=$((counted + 1))
+    done
+    if [ "$counted" -gt 0 ]; then
+        TOTAL="$counted"
+    else
+        TOTAL=4
+    fi
+fi
+
+IS_CUSTOM_STATE=0
+if [ -n "${POKEBAR_STATE_FILE:-}" ]; then
+    STATE_FILE="$POKEBAR_STATE_FILE"
+    IS_CUSTOM_STATE=1
+elif [ -d "/dev/shm" ] && [ -w "/dev/shm" ] && [ -x "/dev/shm" ]; then
+    STATE_FILE="/dev/shm/pokebar_idx"
+else
+    STATE_FILE="/tmp/pokebar_idx"
 fi
 
 IDX=0
-[ -f "$STATE_FILE" ] && IDX=$(cat "$STATE_FILE" 2>/dev/null)
-[ -z "$IDX" ] && IDX=0
+if state_val="$(read_nonneg_int "$STATE_FILE")"; then
+    IDX="$state_val"
+fi
+IDX=$((IDX % TOTAL))
+NEXT=$(((IDX + 1) % TOTAL))
 
-echo "$CURRENT_DIR/frame_${IDX}.png"
+if ! printf '%s\n' "$NEXT" > "$STATE_FILE" 2>/dev/null; then
+    if [ "$IS_CUSTOM_STATE" -eq 0 ] && [ "$STATE_FILE" != "/tmp/pokebar_idx" ]; then
+        STATE_FILE="/tmp/pokebar_idx"
+        IDX=0
+        if state_val="$(read_nonneg_int "$STATE_FILE")"; then
+            IDX="$state_val"
+        fi
+        IDX=$((IDX % TOTAL))
+        NEXT=$(((IDX + 1) % TOTAL))
+        printf '%s\n' "$NEXT" > "$STATE_FILE" 2>/dev/null || true
+    fi
+fi
 
-NEXT=$(( (IDX + 1) % TOTAL ))
-echo "$NEXT" > "$STATE_FILE"
+printf '%s/frame_%s.png\n' "$DIR_PREFIX" "$IDX"
