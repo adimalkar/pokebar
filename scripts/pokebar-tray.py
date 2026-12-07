@@ -8,18 +8,42 @@ Works on GNOME, KDE, XFCE, i3, Sway, Hyprland, Cinnamon, MATE, etc.
 Can run as a floating desktop pet or in the system tray.
 """
 
-import os
-import sys
+import argparse
 import glob
+import os
+import re
+import shutil
+import signal
 import subprocess
+import sys
 import gi
 
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GLib, GdkPixbuf
 
 HOME = os.path.expanduser("~")
-POKEBAR_DIR = os.environ.get("POKEBAR_DIR", os.path.join(HOME, ".config", "pokebar"))
-CURRENT_DIR = os.path.join(POKEBAR_DIR, "current")
+POKEBAR_DIR = os.environ.get("POKEBAR_DIR") or os.path.join(HOME, ".config", "pokebar")
+CURRENT_DIR = os.environ.get("POKEBAR_CURRENT_DIR") or os.path.join(POKEBAR_DIR, "current")
+
+
+def _frame_sort_key(path):
+    """Sort frame_<N>.png numerically by frame index."""
+    match = re.search(r"frame_(\d+)\.png$", os.path.basename(path))
+    return (0, int(match.group(1))) if match else (1, path)
+
+
+def _current_sprite_signature(current_dir=None):
+    """Return mtime signature of active sprite metadata to detect hot-swaps."""
+    target_dir = current_dir or CURRENT_DIR
+    sig = []
+    for fname in ("meta.txt", "info.txt"):
+        fpath = os.path.join(target_dir, fname)
+        try:
+            sig.append(os.stat(fpath).st_mtime_ns)
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
 
 class PokeBuddyWindow(Gtk.Window):
     def __init__(self, size=32, speed=100, x_pos=10, y_pos=10):
@@ -28,6 +52,7 @@ class PokeBuddyWindow(Gtk.Window):
         self.speed = speed
         self.idx = 0
         self.frames = []
+        self._sprite_sig = None
 
         self.set_title("PokeBar Desktop Pet")
         self.set_decorated(False)
@@ -57,7 +82,7 @@ class PokeBuddyWindow(Gtk.Window):
 
     def load_frames(self):
         pattern = os.path.join(CURRENT_DIR, "frame_*.png")
-        files = sorted(glob.glob(pattern))
+        files = sorted(glob.glob(pattern), key=_frame_sort_key)
         self.frames = []
         for f in files:
             try:
@@ -68,8 +93,15 @@ class PokeBuddyWindow(Gtk.Window):
         if not self.frames:
             # Fallback
             self.frames = [GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, self.size, self.size)]
+        self.idx = 0
+        self._sprite_sig = _current_sprite_signature()
+        self.image.set_from_pixbuf(self.frames[0])
 
     def tick(self):
+        sig = _current_sprite_signature()
+        if sig != self._sprite_sig:
+            self.load_frames()
+            return True
         if self.frames:
             self.idx = (self.idx + 1) % len(self.frames)
             self.image.set_from_pixbuf(self.frames[self.idx])
@@ -83,15 +115,20 @@ class PokeBuddyWindow(Gtk.Window):
         return False
 
     def on_click(self, widget, event):
-        # Trigger interaction
+        # Trigger interaction without blocking the GTK main loop
         pokebar_bin = shutil.which("pokebar") or os.path.join(HOME, ".local", "bin", "pokebar")
-        if os.path.exists(pokebar_bin):
-            subprocess.run([pokebar_bin, "interact"])
+        if pokebar_bin and os.path.exists(pokebar_bin):
+            try:
+                subprocess.Popen(
+                    [pokebar_bin, "interact"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
         return True
 
 def main():
-    import argparse
-    import shutil
     parser = argparse.ArgumentParser(description="PokeBar Standalone Desktop Companion")
     parser.add_argument("--size", type=int, default=32, help="Icon size in pixels (default: 32)")
     parser.add_argument("--speed", type=int, default=100, help="Animation tick in ms (default: 100)")
@@ -99,7 +136,13 @@ def main():
     parser.add_argument("--y", type=int, default=6, help="Initial Y position")
     args = parser.parse_args()
 
-    app = PokeBuddyWindow(size=args.size, speed=args.speed, x_pos=args.x, y_pos=args.y)
+    if args.size <= 0:
+        parser.error("--size must be a positive integer")
+    if args.speed <= 0:
+        parser.error("--speed must be a positive integer")
+
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    PokeBuddyWindow(size=args.size, speed=args.speed, x_pos=args.x, y_pos=args.y)
     Gtk.main()
 
 if __name__ == "__main__":

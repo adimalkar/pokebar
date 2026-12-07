@@ -8,6 +8,8 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,6 +62,35 @@ static void resolve_current_dir(char *buf, size_t buf_size) {
     strip_trailing_slashes(buf);
 }
 
+static int parse_nonneg_int(const char *str, int *out) {
+    if (!str) {
+        return 0;
+    }
+    char *end = NULL;
+    errno = 0;
+    long val = strtol(str, &end, 10);
+    if (end == str || errno == ERANGE || val < 0 || val > INT_MAX) {
+        return 0;
+    }
+    *out = (int)val;
+    return 1;
+}
+
+static void lock_state_fd(int fd) {
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    while (fcntl(fd, F_SETLKW, &fl) == -1) {
+        if (errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
 static int read_total_frames(const char *current_dir) {
     const char *dir_prefix = (strcmp(current_dir, "/") == 0) ? "" : current_dir;
     char meta_path[PATH_MAX + 32];
@@ -68,8 +99,12 @@ static int read_total_frames(const char *current_dir) {
     int total_frames = 0;
     FILE *mf = fopen(meta_path, "r");
     if (mf) {
-        if (fscanf(mf, "%d", &total_frames) != 1 || total_frames <= 0) {
-            total_frames = 0;
+        char buf[64];
+        if (fgets(buf, sizeof(buf), mf) != NULL) {
+            int parsed = 0;
+            if (parse_nonneg_int(buf, &parsed) && parsed > 0) {
+                total_frames = parsed;
+            }
         }
         fclose(mf);
     }
@@ -114,36 +149,52 @@ int main(void) {
     int is_custom_state = 0;
     const char *state_file = resolve_state_file(&is_custom_state);
 
-    /* Read current frame index, output it, and advance for the next tick */
+    /* Read current frame index under an exclusive lock, output it, and advance */
     int idx = 0;
-    FILE *sf = fopen(state_file, "r+");
-    if (!sf) {
-        sf = fopen(state_file, "w+");
-    }
-    if (!sf && !is_custom_state && strcmp(state_file, FALLBACK_TMP) != 0) {
+    int fd = open(state_file, O_RDWR | O_CREAT, 0644);
+    if (fd < 0 && !is_custom_state && strcmp(state_file, FALLBACK_TMP) != 0) {
         state_file = FALLBACK_TMP;
-        sf = fopen(state_file, "r+");
-        if (!sf) {
-            sf = fopen(state_file, "w+");
-        }
+        fd = open(state_file, O_RDWR | O_CREAT, 0644);
     }
-    if (sf) {
-        if (fscanf(sf, "%d", &idx) != 1 || idx < 0) {
-            idx = 0;
+    if (fd >= 0) {
+        lock_state_fd(fd);
+
+        char buf[64];
+        ssize_t nread;
+        do {
+            nread = pread(fd, buf, sizeof(buf) - 1, 0);
+        } while (nread < 0 && errno == EINTR);
+        if (nread > 0) {
+            buf[nread] = '\0';
+            if (!parse_nonneg_int(buf, &idx)) {
+                idx = 0;
+            }
         }
+
         idx %= total_frames;
         int next_idx = (idx + 1) % total_frames;
-        rewind(sf);
-        if (fprintf(sf, "%d\n", next_idx) > 0) {
-            fflush(sf);
-            long pos = ftell(sf);
-            if (pos >= 0) {
-                if (ftruncate(fileno(sf), (off_t)pos) != 0) {
-                    /* Best-effort truncation; newline terminates fscanf */
+
+        char out_buf[32];
+        int out_len = snprintf(out_buf, sizeof(out_buf), "%d\n", next_idx);
+        if (out_len > 0 && (size_t)out_len < sizeof(out_buf) && lseek(fd, 0, SEEK_SET) == 0) {
+            ssize_t written = 0;
+            while (written < out_len) {
+                ssize_t w = write(fd, out_buf + written, (size_t)(out_len - written));
+                if (w < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                written += w;
+            }
+            if (written == out_len) {
+                if (ftruncate(fd, (off_t)out_len) != 0) {
+                    /* Best-effort truncation; newline terminates parse */
                 }
             }
         }
-        fclose(sf);
+        close(fd);
     }
 
     const char *dir_prefix = (strcmp(current_dir, "/") == 0) ? "" : current_dir;

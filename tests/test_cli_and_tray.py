@@ -1,0 +1,309 @@
+"""Unit tests for bin/pokebar CLI fixes and scripts/pokebar-tray.py."""
+
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+POKEBAR_BIN = REPO_ROOT / "bin" / "pokebar"
+TRAY_SCRIPT = REPO_ROOT / "scripts" / "pokebar-tray.py"
+PIKACHU_GIF = REPO_ROOT / "assets" / "pokemon" / "025_pikachu.gif"
+
+
+def load_pokebar_module():
+    """Load bin/pokebar as a Python module."""
+    loader = importlib.machinery.SourceFileLoader("pokebar_cli_test", str(POKEBAR_BIN))
+    spec = importlib.util.spec_from_loader("pokebar_cli_test", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def load_tray_module(monkeypatch):
+    """Load scripts/pokebar-tray.py with a lightweight GTK/gi stub."""
+    fake_gi = types.ModuleType("gi")
+    fake_gi.require_version = lambda *args, **kwargs: None
+
+    class FakeWindow:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def set_title(self, *args):
+            pass
+
+        def set_decorated(self, *args):
+            pass
+
+        def set_keep_above(self, *args):
+            pass
+
+        def set_skip_taskbar_hint(self, *args):
+            pass
+
+        def set_skip_pager_hint(self, *args):
+            pass
+
+        def set_app_paintable(self, *args):
+            pass
+
+        def get_screen(self):
+            return types.SimpleNamespace(
+                get_rgba_visual=lambda: None,
+                is_composited=lambda: False,
+            )
+
+        def set_visual(self, *args):
+            pass
+
+        def connect(self, *args):
+            pass
+
+        def add(self, *args):
+            pass
+
+        def move(self, *args):
+            pass
+
+        def show_all(self):
+            pass
+
+    class FakeImage:
+        def __init__(self):
+            self.pixbuf = None
+
+        def set_from_pixbuf(self, pb):
+            self.pixbuf = pb
+
+    fake_gtk = types.SimpleNamespace(
+        Window=FakeWindow,
+        WindowType=types.SimpleNamespace(TOPLEVEL=0),
+        Image=FakeImage,
+        main=lambda: None,
+    )
+    fake_glib = types.SimpleNamespace(timeout_add=lambda *args: 1)
+    fake_gdk = types.SimpleNamespace()
+    fake_pixbuf = types.SimpleNamespace(
+        Colorspace=types.SimpleNamespace(RGB=0),
+        Pixbuf=types.SimpleNamespace(
+            new_from_file_at_scale=lambda path, w, h, preserve: ("file", path, w, h),
+            new=lambda cs, alpha, bits, w, h: ("blank", w, h),
+        ),
+    )
+
+    fake_repo = types.ModuleType("gi.repository")
+    fake_repo.Gtk = fake_gtk
+    fake_repo.Gdk = fake_gdk
+    fake_repo.GLib = fake_glib
+    fake_repo.GdkPixbuf = fake_pixbuf
+    fake_gi.repository = fake_repo
+
+    monkeypatch.setitem(sys.modules, "gi", fake_gi)
+    monkeypatch.setitem(sys.modules, "gi.repository", fake_repo)
+
+    spec = importlib.util.spec_from_file_location("pokebar_tray_test", str(TRAY_SCRIPT))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestPokebarCliFixes:
+    @pytest.mark.parametrize("flag", ["--help", "-h", "help"])
+    def test_help_flags_exit_zero_and_print_usage(self, tmp_path, flag):
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "POKEBAR_DIR": str(tmp_path / "pokebar"),
+        }
+        res = subprocess.run(
+            [sys.executable, str(POKEBAR_BIN), flag],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0
+        assert "Usage: pokebar <command>" in res.stdout
+        assert "Unknown Gen 1 Pokémon" not in res.stdout
+
+    def test_ffmpeg_extractor_starts_at_frame_zero(self, tmp_path):
+        assert shutil.which("ffmpeg"), "ffmpeg is required for this test"
+        pokebar = load_pokebar_module()
+        out_dir = tmp_path / "frames"
+        out_dir.mkdir()
+
+        count = pokebar.extract_frames_ffmpeg(str(PIKACHU_GIF), str(out_dir))
+        assert count > 1
+        assert (out_dir / "frame_0.png").exists()
+        assert (out_dir / f"frame_{count - 1}.png").exists()
+        assert not (out_dir / f"frame_{count}.png").exists()
+
+    def test_reset_cycler_index_resets_custom_state_file(self, tmp_path, monkeypatch):
+        pokebar = load_pokebar_module()
+        custom_state = tmp_path / "custom_idx"
+        custom_state.write_text("9\n", encoding="utf-8")
+        monkeypatch.setenv("POKEBAR_STATE_FILE", str(custom_state))
+        monkeypatch.setattr(pokebar, "STATE_SHM", str(tmp_path / "missing_shm"))
+        monkeypatch.setattr(pokebar, "STATE_TMP", str(tmp_path / "missing_tmp"))
+
+        pokebar.reset_cycler_index()
+        assert custom_state.read_text(encoding="utf-8") == "0\n"
+
+    def test_frame_sort_key_orders_numerically(self):
+        pokebar = load_pokebar_module()
+        paths = [
+            "/tmp/frame_10.png",
+            "/tmp/frame_2.png",
+            "/tmp/frame_0.png",
+            "/tmp/frame_1.png",
+        ]
+        assert sorted(paths, key=pokebar._frame_sort_key) == [
+            "/tmp/frame_0.png",
+            "/tmp/frame_1.png",
+            "/tmp/frame_2.png",
+            "/tmp/frame_10.png",
+        ]
+
+    def test_cli_set_status_next_prev_interact_and_invalid(self, tmp_path):
+        pb_dir = tmp_path / "pokebar"
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "POKEBAR_DIR": str(pb_dir),
+        }
+
+        res_set = subprocess.run(
+            [sys.executable, str(POKEBAR_BIN), "set", "25"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "#025 Pikachu" in res_set.stdout
+
+        res_next = subprocess.run(
+            [sys.executable, str(POKEBAR_BIN), "next"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "#026 Raichu" in res_next.stdout
+
+        res_prev = subprocess.run(
+            [sys.executable, str(POKEBAR_BIN), "prev"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "#025 Pikachu" in res_prev.stdout
+
+        res_interact = subprocess.run(
+            [sys.executable, str(POKEBAR_BIN), "interact"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "Pikachu: Pika Pika!" in res_interact.stdout
+
+        res_bad = subprocess.run(
+            [sys.executable, str(POKEBAR_BIN), "set", "missingno"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad.returncode == 1
+        assert "Unknown Gen 1 Pokémon" in res_bad.stdout
+
+
+class TestPokebarTray:
+    def test_loads_frames_in_numeric_order_and_hot_reloads(
+        self, tmp_path, monkeypatch
+    ):
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        for idx in range(12):
+            (current_dir / f"frame_{idx}.png").write_bytes(b"png")
+        (current_dir / "meta.txt").write_text("12\n", encoding="utf-8")
+        (current_dir / "info.txt").write_text("Bulbasaur\n1\n", encoding="utf-8")
+
+        monkeypatch.setenv("POKEBAR_CURRENT_DIR", str(current_dir))
+        tray = load_tray_module(monkeypatch)
+
+        win = tray.PokeBuddyWindow(size=32, speed=100, x_pos=0, y_pos=0)
+        loaded_paths = [frame[1] for frame in win.frames]
+        assert loaded_paths == [
+            str(current_dir / f"frame_{idx}.png") for idx in range(12)
+        ]
+        assert win.image.pixbuf == ("file", str(current_dir / "frame_0.png"), 32, 32)
+
+        assert win.tick() is True
+        assert win.idx == 1
+        assert win.image.pixbuf == ("file", str(current_dir / "frame_1.png"), 32, 32)
+
+        # Simulate hot-swap by replacing sprite metadata and frames
+        for idx in range(2, 12):
+            (current_dir / f"frame_{idx}.png").unlink()
+        (current_dir / "meta.txt").write_text("2\n", encoding="utf-8")
+        (current_dir / "info.txt").write_text("Mew\n151\n", encoding="utf-8")
+        os.utime(current_dir / "meta.txt", ns=(2_000_000_000, 2_000_000_000))
+
+        assert win.tick() is True
+        assert [frame[1] for frame in win.frames] == [
+            str(current_dir / "frame_0.png"),
+            str(current_dir / "frame_1.png"),
+        ]
+        assert win.idx == 0
+
+    def test_on_click_uses_shutil_and_spawns_nonblocking_subprocess(
+        self, tmp_path, monkeypatch
+    ):
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        monkeypatch.setenv("POKEBAR_CURRENT_DIR", str(current_dir))
+        tray = load_tray_module(monkeypatch)
+
+        fake_bin = tmp_path / "pokebar"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+
+        spawned = []
+        monkeypatch.setattr(tray.shutil, "which", lambda name: str(fake_bin))
+        monkeypatch.setattr(
+            tray.subprocess,
+            "Popen",
+            lambda cmd, **kwargs: spawned.append((cmd, kwargs)),
+        )
+
+        win = tray.PokeBuddyWindow()
+        assert win.on_click(win, None) is True
+        assert len(spawned) == 1
+        assert spawned[0][0] == [str(fake_bin), "interact"]
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["pokebar-tray.py", "--size", "0"],
+            ["pokebar-tray.py", "--size", "-4"],
+            ["pokebar-tray.py", "--speed", "0"],
+            ["pokebar-tray.py", "--speed", "-10"],
+        ],
+    )
+    def test_main_rejects_non_positive_size_or_speed(
+        self, tmp_path, monkeypatch, argv
+    ):
+        monkeypatch.setenv("POKEBAR_CURRENT_DIR", str(tmp_path))
+        tray = load_tray_module(monkeypatch)
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit) as exc:
+            tray.main()
+        assert exc.value.code == 2
