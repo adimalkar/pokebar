@@ -28,6 +28,8 @@ mkdir -p "${BIN_DIR}"
 
 echo -e "\n${BLUE}[1/5] Copying Pokémon sprite assets (all 151 Gen 1 Pokémon)...${NC}"
 cp -r "${REPO_DIR}/assets" "${TARGET_DIR}/"
+mkdir -p "${TARGET_DIR}/configs"
+cp -r "${REPO_DIR}/configs/." "${TARGET_DIR}/configs/"
 
 echo -e "${BLUE}[2/5] Setting up ultra-fast C frame cycler...${NC}"
 cp "${REPO_DIR}/scripts/pokecycle.c" "${TARGET_DIR}/scripts/"

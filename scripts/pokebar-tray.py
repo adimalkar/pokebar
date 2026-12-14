@@ -15,11 +15,10 @@ import re
 import shutil
 import signal
 import subprocess
-import sys
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, Gdk, GLib, GdkPixbuf
+from gi.repository import Gtk, GLib, GdkPixbuf
 
 HOME = os.path.expanduser("~")
 POKEBAR_DIR = os.environ.get("POKEBAR_DIR") or os.path.join(HOME, ".config", "pokebar")
@@ -69,6 +68,7 @@ class PokeBuddyWindow(Gtk.Window):
 
         self.connect("draw", self.on_draw)
         self.connect("button-press-event", self.on_click)
+        self.connect("destroy", Gtk.main_quit)
 
         # Image widget
         self.image = Gtk.Image()

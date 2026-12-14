@@ -167,7 +167,14 @@ class TestPokecycleFrameStepping:
 
     @pytest.mark.parametrize(
         "bad_state",
-        ["-5\n", "garbage\n", "", "99999999999999999999\n"],
+        [
+            "-5\n",
+            "+5\n",
+            "12abc\n",
+            "garbage\n",
+            "",
+            "99999999999999999999\n",
+        ],
     )
     def test_recovers_from_invalid_state_file(
         self, cycler_target, tmp_path, bad_state
@@ -263,7 +270,7 @@ class TestPokecycleDirectoryAndMetaResolution:
 
     @pytest.mark.parametrize(
         "meta_content",
-        [None, "", "0\n", "-3\n", "abc\n", "99999999999999999999\n"],
+        [None, "", "0\n", "-3\n", "+3\n", "3abc\n", "abc\n", "99999999999999999999\n"],
     )
     def test_counts_frames_when_meta_missing_or_invalid(
         self, cycler_target, tmp_path, meta_content
