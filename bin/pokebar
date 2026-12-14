@@ -5,7 +5,9 @@ Author: Aditya Malkar (https://github.com/adimalkar)
 License: MIT
 """
 
+import fcntl
 import glob
+import importlib.util
 import json
 import os
 import random
@@ -13,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 GEN1_POKEMON = [
     "bulbasaur", "ivysaur", "venusaur", "charmander", "charmeleon", "charizard",
@@ -44,13 +47,17 @@ GEN1_POKEMON = [
 
 HOME = os.path.expanduser("~")
 POKEBAR_DIR = os.environ.get("POKEBAR_DIR") or os.path.join(HOME, ".config", "pokebar")
-CURRENT_DIR = os.path.join(POKEBAR_DIR, "current")
+CURRENT_DIR = os.environ.get("POKEBAR_CURRENT_DIR") or os.path.join(
+    POKEBAR_DIR, "current"
+)
 ASSETS_DIR = os.path.join(POKEBAR_DIR, "assets")
 STATE_SHM = "/dev/shm/pokebar_idx"
 STATE_TMP = "/tmp/pokebar_idx"
 
 # Find assets relative to script if running directly from repo
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+REPO_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.realpath(__file__)), "..")
+)
 LOCAL_ASSETS = os.path.join(REPO_ROOT, "assets")
 if os.path.isdir(LOCAL_ASSETS) and not os.path.isdir(ASSETS_DIR):
     ASSETS_DIR = LOCAL_ASSETS
@@ -73,8 +80,11 @@ def reset_cycler_index():
     for f in state_files:
         if os.path.exists(f):
             try:
-                with open(f, "w") as fp:
+                with open(f, "r+", encoding="utf-8") as fp:
+                    fcntl.lockf(fp.fileno(), fcntl.LOCK_EX)
+                    fp.seek(0)
                     fp.write("0\n")
+                    fp.truncate()
             except Exception:
                 pass
 
@@ -86,58 +96,90 @@ def _frame_sort_key(path):
 
 def extract_frames_pillow(gif_path, out_dir):
     from PIL import Image, ImageSequence
-    im = Image.open(gif_path)
+
     count = 0
-    for i, frame in enumerate(ImageSequence.Iterator(im)):
-        rgba = frame.convert("RGBA")
-        out_file = os.path.join(out_dir, f"frame_{i}.png")
-        rgba.save(out_file)
-        count += 1
+    with Image.open(gif_path) as im:
+        for i, frame in enumerate(ImageSequence.Iterator(im)):
+            rgba = frame.convert("RGBA")
+            out_file = os.path.join(out_dir, f"frame_{i}.png")
+            rgba.save(out_file)
+            count += 1
     return count
+
 
 def extract_frames_imagemagick(gif_path, out_dir):
     out_pattern = os.path.join(out_dir, "frame_%d.png")
     cmd = ["magick", gif_path, "-coalesce", out_pattern]
     if not shutil.which("magick") and shutil.which("convert"):
         cmd = ["convert", gif_path, "-coalesce", out_pattern]
-    subprocess.run(cmd, check=True)
+    subprocess.run(
+        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
+    )
     frames = glob.glob(os.path.join(out_dir, "frame_*.png"))
     return len(frames)
+
 
 def extract_frames_ffmpeg(gif_path, out_dir):
     out_pattern = os.path.join(out_dir, "frame_%d.png")
     cmd = ["ffmpeg", "-y", "-i", gif_path, "-start_number", "0", out_pattern]
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    subprocess.run(
+        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
+    )
     frames = glob.glob(os.path.join(out_dir, "frame_*.png"))
     return len(frames)
 
+
 def extract_gif_frames(gif_path, out_dir):
     os.makedirs(out_dir, exist_ok=True)
-    for f in glob.glob(os.path.join(out_dir, "frame_*.png")):
-        try:
-            os.remove(f)
-        except OSError:
-            pass
-
-    try:
-        import PIL
-        return extract_frames_pillow(gif_path, out_dir)
-    except ImportError:
-        pass
-
+    extractors = []
+    if importlib.util.find_spec("PIL") is not None:
+        extractors.append(extract_frames_pillow)
     if shutil.which("magick") or shutil.which("convert"):
-        try:
-            return extract_frames_imagemagick(gif_path, out_dir)
-        except Exception:
-            pass
-
+        extractors.append(extract_frames_imagemagick)
     if shutil.which("ffmpeg"):
-        try:
-            return extract_frames_ffmpeg(gif_path, out_dir)
-        except Exception:
-            pass
+        extractors.append(extract_frames_ffmpeg)
 
-    raise RuntimeError("No frame extractor found! Please install python-pillow, imagemagick, or ffmpeg.")
+    if not extractors:
+        raise RuntimeError(
+            "No frame extractor found! "
+            "Please install python-pillow, imagemagick, or ffmpeg."
+        )
+
+    last_error = None
+    with tempfile.TemporaryDirectory(dir=out_dir, prefix=".extract_") as stage_dir:
+        for extractor in extractors:
+            for stale in glob.glob(os.path.join(stage_dir, "frame_*.png")):
+                try:
+                    os.remove(stale)
+                except OSError:
+                    pass
+            try:
+                count = extractor(gif_path, stage_dir)
+            except Exception as exc:
+                last_error = exc
+                continue
+            if count <= 0:
+                last_error = RuntimeError("Extractor produced 0 frames")
+                continue
+
+            extracted = sorted(
+                glob.glob(os.path.join(stage_dir, "frame_*.png")),
+                key=_frame_sort_key,
+            )
+            if not extracted:
+                last_error = RuntimeError("Extractor produced no frame_*.png files")
+                continue
+
+            for old in glob.glob(os.path.join(out_dir, "frame_*.png")):
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+            for idx, src in enumerate(extracted):
+                shutil.move(src, os.path.join(out_dir, f"frame_{idx}.png"))
+            return len(extracted)
+
+    raise RuntimeError(f"Failed to extract frames from '{gif_path}': {last_error}")
 
 def set_pokemon(target):
     target = target.strip().lower()
@@ -150,13 +192,16 @@ def set_pokemon(target):
             special_dir = os.path.join(REPO_ROOT, "assets", "special", "pikachu-run")
         
         if os.path.isdir(special_dir):
-            os.makedirs(CURRENT_DIR, exist_ok=True)
-            for f in glob.glob(os.path.join(CURRENT_DIR, "frame_*.png")):
-                os.remove(f)
             frames = sorted(
                 glob.glob(os.path.join(special_dir, "frame_*.png")),
                 key=_frame_sort_key,
             )
+            if not frames:
+                print(f"Error: No sprite frames found in {special_dir}")
+                sys.exit(1)
+            os.makedirs(CURRENT_DIR, exist_ok=True)
+            for f in glob.glob(os.path.join(CURRENT_DIR, "frame_*.png")):
+                os.remove(f)
             for i, src in enumerate(frames):
                 shutil.copyfile(src, os.path.join(CURRENT_DIR, f"frame_{i}.png"))
             
@@ -211,7 +256,7 @@ def get_status():
     meta_file = os.path.join(CURRENT_DIR, "meta.txt")
     if os.path.exists(info_file):
         with open(info_file) as f:
-            lines = [l.strip() for l in f.readlines() if l.strip()]
+            lines = [line.strip() for line in f.readlines() if line.strip()]
             name = lines[0] if len(lines) > 0 else "Unknown"
             poke_id = lines[1] if len(lines) > 1 else "?"
             frames = "?"
@@ -219,7 +264,11 @@ def get_status():
                 with open(meta_file) as mf:
                     frames = mf.read().strip()
             print(f"Current Pokémon: {name} (ID: #{poke_id}, Frames: {frames})")
-            return int(poke_id) if str(poke_id).isdigit() else 25
+            if str(poke_id).isdigit():
+                num = int(poke_id)
+                if 1 <= num <= len(GEN1_POKEMON):
+                    return num
+            return 25
     else:
         print("No active Pokémon configured yet. Run 'pokebar set pikachu'.")
         return None
@@ -594,7 +643,7 @@ def interact():
     name = "Pokemon"
     if os.path.exists(info_file):
         with open(info_file) as f:
-            lines = [l.strip() for l in f.readlines()]
+            lines = [line.strip() for line in f.readlines() if line.strip()]
             if lines:
                 name = lines[0]
     

@@ -86,6 +86,7 @@ def load_tray_module(monkeypatch):
         WindowType=types.SimpleNamespace(TOPLEVEL=0),
         Image=FakeImage,
         main=lambda: None,
+        main_quit=lambda *args: None,
     )
     fake_glib = types.SimpleNamespace(timeout_add=lambda *args: 1)
     fake_gdk = types.SimpleNamespace()
@@ -132,8 +133,32 @@ class TestPokebarCliFixes:
         assert "Usage: pokebar <command>" in res.stdout
         assert "Unknown Gen 1 Pokémon" not in res.stdout
 
+    def test_ffmpeg_extractor_invokes_start_number_zero(
+        self, tmp_path, monkeypatch
+    ):
+        pokebar = load_pokebar_module()
+        out_dir = tmp_path / "frames"
+        out_dir.mkdir()
+        captured = []
+
+        def fake_run(cmd, **kwargs):
+            captured.append((cmd, kwargs))
+            (out_dir / "frame_0.png").write_bytes(b"png")
+            (out_dir / "frame_1.png").write_bytes(b"png")
+
+        monkeypatch.setattr(pokebar.subprocess, "run", fake_run)
+        count = pokebar.extract_frames_ffmpeg(str(PIKACHU_GIF), str(out_dir))
+        assert count == 2
+        assert len(captured) == 1
+        cmd, kwargs = captured[0]
+        assert cmd[:4] == ["ffmpeg", "-y", "-i", str(PIKACHU_GIF)]
+        assert "-start_number" in cmd
+        assert cmd[cmd.index("-start_number") + 1] == "0"
+        assert cmd[-1] == str(out_dir / "frame_%d.png")
+        assert kwargs.get("check") is True
+
+    @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg is not installed")
     def test_ffmpeg_extractor_starts_at_frame_zero(self, tmp_path):
-        assert shutil.which("ffmpeg"), "ffmpeg is required for this test"
         pokebar = load_pokebar_module()
         out_dir = tmp_path / "frames"
         out_dir.mkdir()
@@ -144,16 +169,129 @@ class TestPokebarCliFixes:
         assert (out_dir / f"frame_{count - 1}.png").exists()
         assert not (out_dir / f"frame_{count}.png").exists()
 
-    def test_reset_cycler_index_resets_custom_state_file(self, tmp_path, monkeypatch):
+    def test_extract_gif_frames_stages_and_falls_back_cleanly(
+        self, tmp_path, monkeypatch
+    ):
+        pokebar = load_pokebar_module()
+        out_dir = tmp_path / "current"
+        out_dir.mkdir()
+        existing_frame = out_dir / "frame_0.png"
+        existing_frame.write_bytes(b"existing-frame")
+
+        def fail_pillow(gif_path, stage_dir):
+            (Path(stage_dir) / "frame_99.png").write_bytes(b"partial")
+            raise RuntimeError("pillow decode failed")
+
+        def empty_magick(gif_path, stage_dir):
+            return 0
+
+        def ok_ffmpeg(gif_path, stage_dir):
+            # Ensure partial files from earlier failed extractors were cleaned
+            assert not (Path(stage_dir) / "frame_99.png").exists()
+            (Path(stage_dir) / "frame_2.png").write_bytes(b"f2")
+            (Path(stage_dir) / "frame_10.png").write_bytes(b"f10")
+            return 2
+
+        monkeypatch.setattr(pokebar, "extract_frames_pillow", fail_pillow)
+        monkeypatch.setattr(pokebar, "extract_frames_imagemagick", empty_magick)
+        monkeypatch.setattr(pokebar, "extract_frames_ffmpeg", ok_ffmpeg)
+        monkeypatch.setattr(
+            pokebar.importlib.util, "find_spec", lambda name: object()
+        )
+        monkeypatch.setattr(
+            pokebar.shutil,
+            "which",
+            lambda tool: f"/usr/bin/{tool}" if tool in {"magick", "ffmpeg"} else None,
+        )
+
+        count = pokebar.extract_gif_frames(str(PIKACHU_GIF), str(out_dir))
+        assert count == 2
+        assert (out_dir / "frame_0.png").read_bytes() == b"f2"
+        assert (out_dir / "frame_1.png").read_bytes() == b"f10"
+        assert not (out_dir / "frame_2.png").exists()
+
+    def test_extract_gif_frames_preserves_existing_frames_on_total_failure(
+        self, tmp_path, monkeypatch
+    ):
+        pokebar = load_pokebar_module()
+        out_dir = tmp_path / "current"
+        out_dir.mkdir()
+        (out_dir / "frame_0.png").write_bytes(b"keep-me")
+        (out_dir / "frame_1.png").write_bytes(b"keep-me-too")
+
+        monkeypatch.setattr(
+            pokebar,
+            "extract_frames_pillow",
+            lambda *args: (_ for _ in ()).throw(OSError("bad gif")),
+        )
+        monkeypatch.setattr(
+            pokebar.importlib.util, "find_spec", lambda name: object()
+        )
+        monkeypatch.setattr(pokebar.shutil, "which", lambda tool: None)
+
+        with pytest.raises(RuntimeError, match="Failed to extract frames"):
+            pokebar.extract_gif_frames(str(PIKACHU_GIF), str(out_dir))
+
+        assert (out_dir / "frame_0.png").read_bytes() == b"keep-me"
+        assert (out_dir / "frame_1.png").read_bytes() == b"keep-me-too"
+
+    def test_reset_cycler_index_resets_and_truncates_custom_state_file(
+        self, tmp_path, monkeypatch
+    ):
         pokebar = load_pokebar_module()
         custom_state = tmp_path / "custom_idx"
-        custom_state.write_text("9\n", encoding="utf-8")
+        custom_state.write_text("1234\n", encoding="utf-8")
         monkeypatch.setenv("POKEBAR_STATE_FILE", str(custom_state))
         monkeypatch.setattr(pokebar, "STATE_SHM", str(tmp_path / "missing_shm"))
         monkeypatch.setattr(pokebar, "STATE_TMP", str(tmp_path / "missing_tmp"))
 
         pokebar.reset_cycler_index()
         assert custom_state.read_text(encoding="utf-8") == "0\n"
+
+    def test_pokebar_current_dir_override_and_corrupt_info_handling(
+        self, tmp_path
+    ):
+        pb_dir = tmp_path / "pokebar"
+        override_current = tmp_path / "custom_current"
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "POKEBAR_DIR": str(pb_dir),
+            "POKEBAR_CURRENT_DIR": str(override_current),
+        }
+
+        res_set = subprocess.run(
+            [sys.executable, str(POKEBAR_BIN), "set", "pikachu"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "#025 Pikachu" in res_set.stdout
+        assert (override_current / "frame_0.png").exists()
+        assert not (pb_dir / "current").exists()
+
+        # Corrupt info.txt with leading blank line and out-of-range ID should not crash
+        (override_current / "info.txt").write_text(
+            "\nMewtwo\n999\n", encoding="utf-8"
+        )
+        res_interact = subprocess.run(
+            [sys.executable, str(POKEBAR_BIN), "interact"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert res_interact.stdout.strip() == "Mewtwo: ..."
+
+        res_prev = subprocess.run(
+            [sys.executable, str(POKEBAR_BIN), "prev"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "#024 Arbok" in res_prev.stdout
 
     def test_frame_sort_key_orders_numerically(self):
         pokebar = load_pokebar_module()

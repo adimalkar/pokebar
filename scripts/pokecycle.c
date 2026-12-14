@@ -66,10 +66,23 @@ static int parse_nonneg_int(const char *str, int *out) {
     if (!str) {
         return 0;
     }
+    const char *p = str;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p < '0' || *p > '9') {
+        return 0;
+    }
     char *end = NULL;
     errno = 0;
-    long val = strtol(str, &end, 10);
-    if (end == str || errno == ERANGE || val < 0 || val > INT_MAX) {
+    long val = strtol(p, &end, 10);
+    if (end == p || errno == ERANGE || val < 0 || val > INT_MAX) {
+        return 0;
+    }
+    while (*end == ' ' || *end == '\t') {
+        end++;
+    }
+    if (*end != '\0' && *end != '\n' && *end != '\r') {
         return 0;
     }
     *out = (int)val;
