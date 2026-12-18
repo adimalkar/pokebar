@@ -255,3 +255,55 @@ class TestWaybarConfigDiscoveryAndCli:
             "modules-left": ["image#pokemon", "workspaces"],
             "modules-right": [],
         }
+
+    def test_set_waybar_position_handles_missing_pkill_and_failed_reload(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        cfg_file = tmp_path / "config.jsonc"
+        cfg_file.write_text(
+            '{\n  "modules-left": ["workspaces"],\n'
+            '  "modules-right": ["image#pokemon"]\n}\n',
+            encoding="utf-8",
+        )
+
+        # Missing pkill should not raise FileNotFoundError
+        monkeypatch.setattr(
+            pokebar.shutil,
+            "which",
+            lambda cmd: "/usr/bin/waybar" if cmd == "waybar" else None,
+        )
+        pokebar.set_waybar_position(
+            "left", config_path=str(cfg_file), reload_waybar=True
+        )
+        out = capsys.readouterr().out
+        assert "Moved Pokémon module" in out
+        assert "Reloaded Waybar" not in out
+
+        # Non-zero pkill exit status should not claim reload succeeded
+        monkeypatch.setattr(
+            pokebar.shutil,
+            "which",
+            lambda cmd: f"/usr/bin/{cmd}" if cmd in {"waybar", "pkill"} else None,
+        )
+        monkeypatch.setattr(
+            pokebar.subprocess,
+            "run",
+            lambda *args, **kwargs: type("Res", (), {"returncode": 1})(),
+        )
+        pokebar.set_waybar_position(
+            "right", config_path=str(cfg_file), reload_waybar=True
+        )
+        out = capsys.readouterr().out
+        assert "Reloaded Waybar" not in out
+
+        # Zero pkill exit status prints reload confirmation
+        monkeypatch.setattr(
+            pokebar.subprocess,
+            "run",
+            lambda *args, **kwargs: type("Res", (), {"returncode": 0})(),
+        )
+        pokebar.set_waybar_position(
+            "left", config_path=str(cfg_file), reload_waybar=True
+        )
+        out = capsys.readouterr().out
+        assert "Reloaded Waybar successfully!" in out

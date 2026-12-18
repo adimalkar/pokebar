@@ -379,9 +379,12 @@ class TestPokecycleEdgeCases:
         assert res.stdout.strip() == f"{current_dir}/frame_0.png"
         assert state_file.read_text(encoding="utf-8") == "1\n"
 
-    def test_concurrent_c_cycler_invocations_do_not_drop_ticks(
-        self, pokecycle_bin, tmp_path
+    def test_concurrent_cycler_invocations_do_not_drop_ticks(
+        self, cycler_target, tmp_path
     ):
+        if cycler_target.suffix == ".sh" and not shutil.which("flock"):
+            pytest.skip("flock is not installed")
+
         current_dir = tmp_path / "current"
         current_dir.mkdir()
         total_frames = 100
@@ -398,10 +401,35 @@ class TestPokecycleEdgeCases:
         with ThreadPoolExecutor(max_workers=8) as pool:
             outputs = list(
                 pool.map(
-                    lambda _: run_cycler(pokecycle_bin, env_overrides=env),
+                    lambda _: run_cycler(cycler_target, env_overrides=env),
                     range(workers),
                 )
             )
 
         assert len(set(outputs)) == workers
         assert state_file.read_text(encoding="utf-8") == f"{workers}\n"
+
+    def test_unwritable_custom_state_file_defaults_to_frame_zero(
+        self, cycler_target, tmp_path
+    ):
+        if os.geteuid() == 0:
+            pytest.skip("root ignores read-only file permissions")
+
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        (current_dir / "meta.txt").write_text("10\n", encoding="utf-8")
+        state_file = tmp_path / "readonly_state"
+        state_file.write_text("7\n", encoding="utf-8")
+        state_file.chmod(0o444)
+
+        try:
+            env = {
+                "POKEBAR_CURRENT_DIR": str(current_dir),
+                "POKEBAR_STATE_FILE": str(state_file),
+            }
+            assert run_cycler(cycler_target, env_overrides=env) == (
+                f"{current_dir}/frame_0.png"
+            )
+            assert state_file.read_text(encoding="utf-8") == "7\n"
+        finally:
+            state_file.chmod(0o644)

@@ -81,12 +81,57 @@ def reset_cycler_index():
         if os.path.exists(f):
             try:
                 with open(f, "r+", encoding="utf-8") as fp:
+                    # Coordinate with both pokecycle.sh (flock) and pokecycle.c (fcntl)
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
                     fcntl.lockf(fp.fileno(), fcntl.LOCK_EX)
                     fp.seek(0)
                     fp.write("0\n")
                     fp.truncate()
             except Exception:
                 pass
+
+
+def _atomic_write_text(path, content):
+    """Write `content` to `path` atomically via a same-directory temp file."""
+    parent = os.path.dirname(path) or "."
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=f".{os.path.basename(path)}.",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(content)
+            tmp.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _prune_excess_frames(out_dir, keep_count):
+    """Remove trailing frame_<N>.png files with index >= `keep_count`."""
+    for old in glob.glob(os.path.join(out_dir, "frame_*.png")):
+        match = re.search(r"^frame_(\d+)\.png$", os.path.basename(old))
+        if match and int(match.group(1)) < keep_count:
+            continue
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+
+
+def _install_staged_frames(staged_frames, out_dir):
+    """Atomically install staged frame files into `out_dir` in index order."""
+    for idx, src in enumerate(staged_frames):
+        os.replace(src, os.path.join(out_dir, f"frame_{idx}.png"))
 
 
 def _frame_sort_key(path):
@@ -129,7 +174,7 @@ def extract_frames_ffmpeg(gif_path, out_dir):
     return len(frames)
 
 
-def extract_gif_frames(gif_path, out_dir):
+def extract_gif_frames(gif_path, out_dir, prune_excess=True):
     os.makedirs(out_dir, exist_ok=True)
     extractors = []
     if importlib.util.find_spec("PIL") is not None:
@@ -170,16 +215,25 @@ def extract_gif_frames(gif_path, out_dir):
                 last_error = RuntimeError("Extractor produced no frame_*.png files")
                 continue
 
-            for old in glob.glob(os.path.join(out_dir, "frame_*.png")):
-                try:
-                    os.remove(old)
-                except OSError:
-                    pass
-            for idx, src in enumerate(extracted):
-                shutil.move(src, os.path.join(out_dir, f"frame_{idx}.png"))
+            _install_staged_frames(extracted, out_dir)
+            if prune_excess:
+                _prune_excess_frames(out_dir, len(extracted))
             return len(extracted)
 
     raise RuntimeError(f"Failed to extract frames from '{gif_path}': {last_error}")
+
+
+def _commit_active_pokemon(display_name, poke_id, count, notify_msg):
+    """Atomically publish metadata, reset index, prune stale frames, and notify."""
+    _atomic_write_text(os.path.join(CURRENT_DIR, "meta.txt"), f"{count}\n")
+    _atomic_write_text(
+        os.path.join(CURRENT_DIR, "info.txt"), f"{display_name}\n{poke_id}\n"
+    )
+    reset_cycler_index()
+    _prune_excess_frames(CURRENT_DIR, count)
+    first_frame = os.path.join(CURRENT_DIR, "frame_0.png")
+    send_notification("PokeBar", notify_msg, first_frame)
+
 
 def set_pokemon(target):
     target = target.strip().lower()
@@ -190,30 +244,37 @@ def set_pokemon(target):
         special_dir = os.path.join(ASSETS_DIR, "special", "pikachu-run")
         if not os.path.isdir(special_dir):
             special_dir = os.path.join(REPO_ROOT, "assets", "special", "pikachu-run")
-        
-        if os.path.isdir(special_dir):
-            frames = sorted(
-                glob.glob(os.path.join(special_dir, "frame_*.png")),
-                key=_frame_sort_key,
-            )
-            if not frames:
-                print(f"Error: No sprite frames found in {special_dir}")
-                sys.exit(1)
-            os.makedirs(CURRENT_DIR, exist_ok=True)
-            for f in glob.glob(os.path.join(CURRENT_DIR, "frame_*.png")):
-                os.remove(f)
+        if not os.path.isdir(special_dir):
+            print(f"Error: Special sprite directory not found in {ASSETS_DIR}")
+            sys.exit(1)
+
+        frames = sorted(
+            glob.glob(os.path.join(special_dir, "frame_*.png")),
+            key=_frame_sort_key,
+        )
+        if not frames:
+            print(f"Error: No sprite frames found in {special_dir}")
+            sys.exit(1)
+
+        os.makedirs(CURRENT_DIR, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            dir=CURRENT_DIR, prefix=".stage_"
+        ) as stage_dir:
+            staged = []
             for i, src in enumerate(frames):
-                shutil.copyfile(src, os.path.join(CURRENT_DIR, f"frame_{i}.png"))
-            
-            with open(os.path.join(CURRENT_DIR, "meta.txt"), "w") as f:
-                f.write(f"{len(frames)}\n")
-            with open(os.path.join(CURRENT_DIR, "info.txt"), "w") as f:
-                f.write("Pikachu (Running)\n25\n")
-            
-            reset_cycler_index()
-            send_notification("PokeBar", "Pikachu (Running) is now active! ⚡", os.path.join(CURRENT_DIR, "frame_0.png"))
-            print("Set active Pokémon to: Pikachu (Running) [Special 4-Frame Runner]")
-            return
+                dst = os.path.join(stage_dir, f"frame_{i}.png")
+                shutil.copyfile(src, dst)
+                staged.append(dst)
+            _install_staged_frames(staged, CURRENT_DIR)
+
+        _commit_active_pokemon(
+            "Pikachu (Running)",
+            25,
+            len(frames),
+            "Pikachu (Running) is now active! ⚡",
+        )
+        print("Set active Pokémon to: Pikachu (Running) [Special 4-Frame Runner]")
+        return
 
     if target.isdigit():
         num = int(target)
@@ -226,7 +287,10 @@ def set_pokemon(target):
             poke_id = GEN1_POKEMON.index(target) + 1
 
     if not poke_id or not poke_name:
-        print(f"Error: Unknown Gen 1 Pokémon '{target}'. Use 'pokebar list' to see all 151.")
+        print(
+            f"Error: Unknown Gen 1 Pokémon '{target}'. "
+            "Use 'pokebar list' to see all 151."
+        )
         sys.exit(1)
 
     gif_fname = f"{poke_id:03d}_{poke_name}.gif"
@@ -239,17 +303,16 @@ def set_pokemon(target):
         sys.exit(1)
 
     os.makedirs(CURRENT_DIR, exist_ok=True)
-    count = extract_gif_frames(gif_path, CURRENT_DIR)
+    count = extract_gif_frames(gif_path, CURRENT_DIR, prune_excess=False)
 
-    with open(os.path.join(CURRENT_DIR, "meta.txt"), "w") as f:
-        f.write(f"{count}\n")
-    with open(os.path.join(CURRENT_DIR, "info.txt"), "w") as f:
-        f.write(f"{poke_name.capitalize()}\n{poke_id}\n")
-
-    reset_cycler_index()
-    first_frame = os.path.join(CURRENT_DIR, "frame_0.png")
-    send_notification("PokeBar", f"#{poke_id:03d} {poke_name.capitalize()} is now active! 🎉", first_frame)
-    print(f"Set active Pokémon to: #{poke_id:03d} {poke_name.capitalize()} ({count} frames)")
+    display_name = poke_name.capitalize()
+    _commit_active_pokemon(
+        display_name,
+        poke_id,
+        count,
+        f"#{poke_id:03d} {display_name} is now active! 🎉",
+    )
+    print(f"Set active Pokémon to: #{poke_id:03d} {display_name} ({count} frames)")
 
 def get_status():
     info_file = os.path.join(CURRENT_DIR, "info.txt")
@@ -618,11 +681,14 @@ def set_waybar_position(pos, config_path=None, reload_waybar=True):
         f.write(new_content)
 
     print(f"✓ Moved Pokémon module to '{group_target}' in {target_file}")
-    if reload_waybar and shutil.which("waybar"):
-        subprocess.run(
-            ["pkill", "-SIGUSR2", "waybar"], stderr=subprocess.DEVNULL, check=False
+    if reload_waybar and shutil.which("waybar") and shutil.which("pkill"):
+        res = subprocess.run(
+            ["pkill", "-SIGUSR2", "waybar"],
+            stderr=subprocess.DEVNULL,
+            check=False,
         )
-        print("✓ Reloaded Waybar successfully!")
+        if res.returncode == 0:
+            print("✓ Reloaded Waybar successfully!")
 
 def list_pokemon():
     print("=== PokeBar: Gen 1 Pokémon (151 Total) ===")
