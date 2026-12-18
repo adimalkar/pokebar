@@ -86,23 +86,56 @@ else
     STATE_FILE="/tmp/pokebar_idx"
 fi
 
-IDX=0
-if state_val="$(read_nonneg_int "$STATE_FILE")"; then
-    IDX="$state_val"
-fi
-IDX=$((IDX % TOTAL))
-NEXT=$(((IDX + 1) % TOTAL))
+step_state_file() {
+    local state_file="$1"
+    local total="$2"
+    local val=0
+    local next=0
 
-if ! printf '%s\n' "$NEXT" > "$STATE_FILE" 2>/dev/null; then
+    if command -v flock >/dev/null 2>&1; then
+        # Open for append without truncating so flock serializes readers/writers
+        { exec 9>>"$state_file"; } 2>/dev/null || return 1
+        if ! flock -x 9 2>/dev/null; then
+            exec 9>&-
+            return 1
+        fi
+        if val="$(read_nonneg_int "$state_file")"; then
+            IDX="$val"
+        else
+            IDX=0
+        fi
+        IDX=$((IDX % total))
+        next=$(((IDX + 1) % total))
+        if ! printf '%s\n' "$next" > "$state_file" 2>/dev/null; then
+            exec 9>&-
+            return 1
+        fi
+        exec 9>&-
+        return 0
+    fi
+
+    if [ -e "$state_file" ] && [ ! -w "$state_file" ]; then
+        return 1
+    fi
+    if val="$(read_nonneg_int "$state_file")"; then
+        IDX="$val"
+    else
+        IDX=0
+    fi
+    IDX=$((IDX % total))
+    next=$(((IDX + 1) % total))
+    printf '%s\n' "$next" > "$state_file" 2>/dev/null || return 1
+    return 0
+}
+
+IDX=0
+if ! step_state_file "$STATE_FILE" "$TOTAL"; then
+    IDX=0
     if [ "$IS_CUSTOM_STATE" -eq 0 ] && [ "$STATE_FILE" != "/tmp/pokebar_idx" ]; then
         STATE_FILE="/tmp/pokebar_idx"
-        IDX=0
-        if state_val="$(read_nonneg_int "$STATE_FILE")"; then
-            IDX="$state_val"
+        if ! step_state_file "$STATE_FILE" "$TOTAL"; then
+            IDX=0
         fi
-        IDX=$((IDX % TOTAL))
-        NEXT=$(((IDX + 1) % TOTAL))
-        printf '%s\n' "$NEXT" > "$STATE_FILE" 2>/dev/null || true
     fi
 fi
 

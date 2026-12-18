@@ -362,6 +362,75 @@ class TestPokebarCliFixes:
         assert res_bad.returncode == 1
         assert "Unknown Gen 1 Pokémon" in res_bad.stdout
 
+    def test_set_pokemon_prunes_excess_frames_and_leaves_no_temp_files(
+        self, tmp_path
+    ):
+        pb_dir = tmp_path / "pokebar"
+        current_dir = pb_dir / "current"
+        current_dir.mkdir(parents=True)
+        for idx in range(12):
+            (current_dir / f"frame_{idx}.png").write_bytes(b"stale")
+        (current_dir / "meta.txt").write_text("12\n", encoding="utf-8")
+
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "POKEBAR_DIR": str(pb_dir),
+        }
+        subprocess.run(
+            [sys.executable, str(POKEBAR_BIN), "set", "pikachu-run"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        names = sorted(p.name for p in current_dir.iterdir())
+        assert names == [
+            "frame_0.png",
+            "frame_1.png",
+            "frame_2.png",
+            "frame_3.png",
+            "info.txt",
+            "meta.txt",
+        ]
+        assert (current_dir / "meta.txt").read_text(encoding="utf-8") == "4\n"
+        assert (current_dir / "info.txt").read_text(encoding="utf-8") == (
+            "Pikachu (Running)\n25\n"
+        )
+
+        # Seed a huge stale frame index and switch to a GIF sprite
+        (current_dir / "frame_99.png").write_bytes(b"stale-99")
+        subprocess.run(
+            [sys.executable, str(POKEBAR_BIN), "set", "diglett"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        count = int((current_dir / "meta.txt").read_text(encoding="utf-8").strip())
+        assert count > 0
+        assert not (current_dir / "frame_99.png").exists()
+        assert sorted(p.name for p in current_dir.iterdir()) == sorted(
+            ["info.txt", "meta.txt"] + [f"frame_{i}.png" for i in range(count)]
+        )
+
+    def test_pikachu_run_missing_special_dir_preserves_current_frames(
+        self, tmp_path, monkeypatch
+    ):
+        pokebar = load_pokebar_module()
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        (current_dir / "frame_0.png").write_bytes(b"keep-frame")
+        monkeypatch.setattr(pokebar, "CURRENT_DIR", str(current_dir))
+        monkeypatch.setattr(pokebar, "ASSETS_DIR", str(tmp_path / "no_assets"))
+        monkeypatch.setattr(pokebar, "REPO_ROOT", str(tmp_path / "no_repo"))
+
+        with pytest.raises(SystemExit) as exc:
+            pokebar.set_pokemon("pikachu-run")
+        assert exc.value.code == 1
+        assert (current_dir / "frame_0.png").read_bytes() == b"keep-frame"
+
 
 class TestPokebarTray:
     def test_loads_frames_in_numeric_order_and_hot_reloads(
@@ -426,6 +495,77 @@ class TestPokebarTray:
         assert win.on_click(win, None) is True
         assert len(spawned) == 1
         assert spawned[0][0] == [str(fake_bin), "interact"]
+
+    def test_sprite_signature_detects_atomic_replace_with_same_mtime(
+        self, tmp_path, monkeypatch
+    ):
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        (current_dir / "frame_0.png").write_bytes(b"png")
+        meta = current_dir / "meta.txt"
+        info = current_dir / "info.txt"
+        meta.write_text("1\n", encoding="utf-8")
+        info.write_text("Pikachu\n25\n", encoding="utf-8")
+        fixed_ns = 1_700_000_000_000_000_000
+        os.utime(meta, ns=(fixed_ns, fixed_ns))
+        os.utime(info, ns=(fixed_ns, fixed_ns))
+
+        monkeypatch.setenv("POKEBAR_CURRENT_DIR", str(current_dir))
+        tray = load_tray_module(monkeypatch)
+        win = tray.PokeBuddyWindow(size=32, speed=100, x_pos=0, y_pos=0)
+        sig_before = win._sprite_sig
+
+        # Replace meta.txt atomically and force identical mtime_ns
+        (current_dir / "frame_1.png").write_bytes(b"png")
+        tmp_meta = current_dir / ".meta.tmp"
+        tmp_meta.write_text("2\n", encoding="utf-8")
+        os.replace(tmp_meta, meta)
+        os.utime(meta, ns=(fixed_ns, fixed_ns))
+
+        assert tray._current_sprite_signature(str(current_dir)) != sig_before
+        assert win.tick() is True
+        assert len(win.frames) == 2
+
+    def test_on_click_reaps_finished_children_and_ignores_non_executable(
+        self, tmp_path, monkeypatch
+    ):
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        monkeypatch.setenv("POKEBAR_CURRENT_DIR", str(current_dir))
+        tray = load_tray_module(monkeypatch)
+
+        fake_bin = tmp_path / "pokebar"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake_bin.chmod(0o644)
+        monkeypatch.setattr(tray.shutil, "which", lambda name: str(fake_bin))
+
+        spawned = []
+        monkeypatch.setattr(
+            tray.subprocess,
+            "Popen",
+            lambda cmd, **kwargs: spawned.append(cmd),
+        )
+        win = tray.PokeBuddyWindow()
+        assert win.on_click(win, None) is True
+        assert spawned == []
+
+        fake_bin.chmod(0o755)
+        state = {"rc": None}
+
+        class FakeProc:
+            def poll(self):
+                return state["rc"]
+
+        monkeypatch.setattr(tray.subprocess, "Popen", lambda cmd, **kwargs: FakeProc())
+        assert win.on_click(win, None) is True
+        assert len(win._child_procs) == 1
+
+        win.tick()
+        assert len(win._child_procs) == 1
+
+        state["rc"] = 0
+        win.tick()
+        assert win._child_procs == []
 
     @pytest.mark.parametrize(
         "argv",

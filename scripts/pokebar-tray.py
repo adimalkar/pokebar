@@ -32,13 +32,14 @@ def _frame_sort_key(path):
 
 
 def _current_sprite_signature(current_dir=None):
-    """Return mtime signature of active sprite metadata to detect hot-swaps."""
+    """Return stat signature of active sprite metadata to detect hot-swaps."""
     target_dir = current_dir or CURRENT_DIR
     sig = []
     for fname in ("meta.txt", "info.txt"):
         fpath = os.path.join(target_dir, fname)
         try:
-            sig.append(os.stat(fpath).st_mtime_ns)
+            st = os.stat(fpath)
+            sig.append((st.st_mtime_ns, st.st_ino, st.st_size))
         except OSError:
             sig.append(None)
     return tuple(sig)
@@ -52,6 +53,7 @@ class PokeBuddyWindow(Gtk.Window):
         self.idx = 0
         self.frames = []
         self._sprite_sig = None
+        self._child_procs = []
 
         self.set_title("PokeBar Desktop Pet")
         self.set_decorated(False)
@@ -97,7 +99,19 @@ class PokeBuddyWindow(Gtk.Window):
         self._sprite_sig = _current_sprite_signature()
         self.image.set_from_pixbuf(self.frames[0])
 
+    def _reap_children(self):
+        """Reap any finished interaction subprocesses to avoid zombie accumulation."""
+        alive = []
+        for proc in self._child_procs:
+            try:
+                if proc.poll() is None:
+                    alive.append(proc)
+            except Exception:
+                pass
+        self._child_procs = alive
+
     def tick(self):
+        self._reap_children()
         sig = _current_sprite_signature()
         if sig != self._sprite_sig:
             self.load_frames()
@@ -116,14 +130,23 @@ class PokeBuddyWindow(Gtk.Window):
 
     def on_click(self, widget, event):
         # Trigger interaction without blocking the GTK main loop
-        pokebar_bin = shutil.which("pokebar") or os.path.join(HOME, ".local", "bin", "pokebar")
-        if pokebar_bin and os.path.exists(pokebar_bin):
+        self._reap_children()
+        pokebar_bin = shutil.which("pokebar") or os.path.join(
+            HOME, ".local", "bin", "pokebar"
+        )
+        if (
+            pokebar_bin
+            and os.path.isfile(pokebar_bin)
+            and os.access(pokebar_bin, os.X_OK)
+        ):
             try:
-                subprocess.Popen(
+                proc = subprocess.Popen(
                     [pokebar_bin, "interact"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
+                if proc is not None:
+                    self._child_procs.append(proc)
             except OSError:
                 pass
         return True
