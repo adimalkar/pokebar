@@ -174,6 +174,7 @@ class TestPokecycleFrameStepping:
             "garbage\n",
             "",
             "99999999999999999999\n",
+            "2\rgarbage\n",
         ],
     )
     def test_recovers_from_invalid_state_file(
@@ -183,7 +184,7 @@ class TestPokecycleFrameStepping:
         current_dir.mkdir()
         (current_dir / "meta.txt").write_text("4\n", encoding="utf-8")
         state_file = tmp_path / "state"
-        state_file.write_text(bad_state, encoding="utf-8")
+        state_file.write_bytes(bad_state.encode("utf-8"))
 
         env = {
             "POKEBAR_CURRENT_DIR": str(current_dir),
@@ -213,6 +214,22 @@ class TestPokecycleFrameStepping:
             f"{current_dir}/frame_8.png"
         )
         assert state_file.read_text(encoding="utf-8") == "9\n"
+
+    def test_accepts_crlf_state_and_meta(self, cycler_target, tmp_path):
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        (current_dir / "meta.txt").write_bytes(b"5\r\n")
+        state_file = tmp_path / "state"
+        state_file.write_bytes(b"3\r\n")
+
+        env = {
+            "POKEBAR_CURRENT_DIR": str(current_dir),
+            "POKEBAR_STATE_FILE": str(state_file),
+        }
+        assert run_cycler(cycler_target, env_overrides=env) == (
+            f"{current_dir}/frame_3.png"
+        )
+        assert state_file.read_text(encoding="utf-8") == "4\n"
 
 
 class TestPokecycleDirectoryAndMetaResolution:
@@ -270,7 +287,17 @@ class TestPokecycleDirectoryAndMetaResolution:
 
     @pytest.mark.parametrize(
         "meta_content",
-        [None, "", "0\n", "-3\n", "+3\n", "3abc\n", "abc\n", "99999999999999999999\n"],
+        [
+            None,
+            "",
+            "0\n",
+            "-3\n",
+            "+3\n",
+            "3abc\n",
+            "abc\n",
+            "99999999999999999999\n",
+            "6\rfoo\n",
+        ],
     )
     def test_counts_frames_when_meta_missing_or_invalid(
         self, cycler_target, tmp_path, meta_content
@@ -280,7 +307,7 @@ class TestPokecycleDirectoryAndMetaResolution:
         for idx in range(3):
             (current_dir / f"frame_{idx}.png").write_bytes(b"png")
         if meta_content is not None:
-            (current_dir / "meta.txt").write_text(meta_content, encoding="utf-8")
+            (current_dir / "meta.txt").write_bytes(meta_content.encode("utf-8"))
 
         state_file = tmp_path / "state"
         env = {

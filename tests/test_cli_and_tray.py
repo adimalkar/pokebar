@@ -431,6 +431,89 @@ class TestPokebarCliFixes:
         assert exc.value.code == 1
         assert (current_dir / "frame_0.png").read_bytes() == b"keep-frame"
 
+    @pytest.mark.parametrize("bad_target", ["²", "٢٥", "①"])
+    def test_set_pokemon_rejects_non_ascii_digits_without_crashing(
+        self, tmp_path, bad_target
+    ):
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "POKEBAR_DIR": str(tmp_path / "pokebar"),
+        }
+        res = subprocess.run(
+            [sys.executable, str(POKEBAR_BIN), "set", bad_target],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 1
+        assert "Unknown Gen 1 Pokémon" in res.stdout
+        assert "Traceback" not in res.stderr
+
+    def test_get_status_handles_non_ascii_digit_id_safely(
+        self, tmp_path, monkeypatch
+    ):
+        pokebar = load_pokebar_module()
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        (current_dir / "info.txt").write_text("Mew\n²\n", encoding="utf-8")
+        (current_dir / "meta.txt").write_text("4\n", encoding="utf-8")
+        monkeypatch.setattr(pokebar, "CURRENT_DIR", str(current_dir))
+        assert pokebar.get_status() == 25
+
+    def test_extract_gif_frames_ignores_non_numeric_frame_files(
+        self, tmp_path, monkeypatch
+    ):
+        pokebar = load_pokebar_module()
+        out_dir = tmp_path / "current"
+        out_dir.mkdir()
+
+        def produce_with_extra(gif_path, stage_dir):
+            (Path(stage_dir) / "frame_0.png").write_bytes(b"f0")
+            (Path(stage_dir) / "frame_1.png").write_bytes(b"f1")
+            (Path(stage_dir) / "frame_preview.png").write_bytes(b"ignored")
+            return 3
+
+        monkeypatch.setattr(pokebar, "extract_frames_pillow", produce_with_extra)
+        monkeypatch.setattr(
+            pokebar.importlib.util, "find_spec", lambda name: object()
+        )
+        monkeypatch.setattr(pokebar.shutil, "which", lambda tool: None)
+
+        count = pokebar.extract_gif_frames(str(PIKACHU_GIF), str(out_dir))
+        assert count == 2
+        assert sorted(p.name for p in out_dir.iterdir()) == [
+            "frame_0.png",
+            "frame_1.png",
+        ]
+
+    def test_pikachu_run_ignores_non_numeric_frame_files(
+        self, tmp_path, monkeypatch
+    ):
+        pokebar = load_pokebar_module()
+        assets_dir = tmp_path / "assets"
+        special_dir = assets_dir / "special" / "pikachu-run"
+        special_dir.mkdir(parents=True)
+        (special_dir / "frame_0.png").write_bytes(b"s0")
+        (special_dir / "frame_1.png").write_bytes(b"s1")
+        (special_dir / "frame_sheet.png").write_bytes(b"ignored")
+        current_dir = tmp_path / "current"
+
+        monkeypatch.setattr(pokebar, "ASSETS_DIR", str(assets_dir))
+        monkeypatch.setattr(pokebar, "CURRENT_DIR", str(current_dir))
+        monkeypatch.setattr(pokebar, "send_notification", lambda *args: None)
+        monkeypatch.setattr(pokebar, "reset_cycler_index", lambda: None)
+
+        pokebar.set_pokemon("pikachu-run")
+        assert (current_dir / "meta.txt").read_text(encoding="utf-8") == "2\n"
+        assert sorted(p.name for p in current_dir.iterdir()) == [
+            "frame_0.png",
+            "frame_1.png",
+            "info.txt",
+            "meta.txt",
+        ]
+
 
 class TestPokebarTray:
     def test_loads_frames_in_numeric_order_and_hot_reloads(
@@ -470,6 +553,34 @@ class TestPokebarTray:
             str(current_dir / "frame_1.png"),
         ]
         assert win.idx == 0
+
+    def test_load_frames_respects_meta_limit_and_ignores_non_numeric(
+        self, tmp_path, monkeypatch
+    ):
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        for idx in range(6):
+            (current_dir / f"frame_{idx}.png").write_bytes(b"png")
+        (current_dir / "frame_preview.png").write_bytes(b"ignored")
+        # Simulate mid-swap window: meta.txt already updated to 3 before pruning
+        (current_dir / "meta.txt").write_text("3\n", encoding="utf-8")
+        (current_dir / "info.txt").write_text("Mew\n151\n", encoding="utf-8")
+
+        monkeypatch.setenv("POKEBAR_CURRENT_DIR", str(current_dir))
+        tray = load_tray_module(monkeypatch)
+        win = tray.PokeBuddyWindow(size=32, speed=100, x_pos=0, y_pos=0)
+        assert [frame[1] for frame in win.frames] == [
+            str(current_dir / "frame_0.png"),
+            str(current_dir / "frame_1.png"),
+            str(current_dir / "frame_2.png"),
+        ]
+
+        # Invalid/missing meta falls back to all numbered frames only
+        (current_dir / "meta.txt").write_text("²\n", encoding="utf-8")
+        win.load_frames()
+        assert [frame[1] for frame in win.frames] == [
+            str(current_dir / f"frame_{idx}.png") for idx in range(6)
+        ]
 
     def test_on_click_uses_shutil_and_spawns_nonblocking_subprocess(
         self, tmp_path, monkeypatch

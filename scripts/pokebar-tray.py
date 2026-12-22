@@ -31,6 +31,22 @@ def _frame_sort_key(path):
     return (0, int(match.group(1))) if match else (1, path)
 
 
+def _read_frame_count(current_dir=None):
+    """Return positive frame count from meta.txt, or None if missing/invalid."""
+    target_dir = current_dir or CURRENT_DIR
+    meta_path = os.path.join(target_dir, "meta.txt")
+    try:
+        with open(meta_path, encoding="utf-8") as mf:
+            raw = mf.readline().strip()
+    except OSError:
+        return None
+    if raw.isascii() and raw.isdigit():
+        count = int(raw)
+        if count > 0:
+            return count
+    return None
+
+
 def _current_sprite_signature(current_dir=None):
     """Return stat signature of active sprite metadata to detect hot-swaps."""
     target_dir = current_dir or CURRENT_DIR
@@ -84,7 +100,17 @@ class PokeBuddyWindow(Gtk.Window):
 
     def load_frames(self):
         pattern = os.path.join(CURRENT_DIR, "frame_*.png")
-        files = sorted(glob.glob(pattern), key=_frame_sort_key)
+        frame_limit = _read_frame_count(CURRENT_DIR)
+        numbered = []
+        for path in glob.glob(pattern):
+            match = re.fullmatch(r"frame_(\d+)\.png", os.path.basename(path))
+            if not match:
+                continue
+            idx = int(match.group(1))
+            if frame_limit is not None and idx >= frame_limit:
+                continue
+            numbered.append((idx, path))
+        files = [path for _, path in sorted(numbered)]
         self.frames = []
         for f in files:
             try:
