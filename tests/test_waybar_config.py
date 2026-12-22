@@ -66,6 +66,17 @@ class TestFindWaybarPosition:
         }"""
         assert pokebar.find_waybar_position(cfg) is None
 
+    def test_ignores_nested_modules_group_keys(self):
+        cfg = """{
+            "modules-left": ["hyprland/workspaces"],
+            "group/nested": {
+                "modules-left": ["image#pokemon"],
+                "modules-right": ["clock"]
+            },
+            "modules-right": ["tray"]
+        }"""
+        assert pokebar.find_waybar_position(cfg) is None
+
 
 class TestPatchWaybarConfig:
     def test_move_from_last_element_keeps_valid_json(self):
@@ -185,6 +196,45 @@ class TestPatchWaybarConfig:
         cfg = '{"modules-left": ["clock"]}'
         with pytest.raises(ValueError, match="modules-center"):
             pokebar.patch_waybar_config(cfg, "modules-center")
+
+    def test_patch_ignores_nested_modules_groups_in_single_and_multi_bar(self):
+        nested = """{
+    "modules-left": ["image#pokemon", "workspaces"],
+    "group/nested": {
+        "modules-left": ["image#pokemon"],
+        "modules-right": ["clock"]
+    }
+}"""
+        with pytest.raises(ValueError, match="modules-right"):
+            pokebar.patch_waybar_config(nested, "modules-right")
+
+        single = """{
+    "modules-left": ["workspaces"],
+    "group/nested": {
+        "modules-left": ["image#pokemon"]
+    },
+    "modules-right": ["clock"]
+}"""
+        patched = json.loads(pokebar.patch_waybar_config(single, "modules-right"))
+        assert patched["modules-right"] == ["image#pokemon", "clock"]
+        assert patched["group/nested"]["modules-left"] == ["image#pokemon"]
+
+        multi = json.dumps(
+            [
+                {
+                    "modules-left": ["workspaces"],
+                    "custom/sub": {"modules-right": ["image#pokemon"]},
+                },
+                {
+                    "modules-left": ["taskbar"],
+                    "modules-right": ["clock"],
+                },
+            ],
+            indent=2,
+        )
+        patched_multi = json.loads(pokebar.patch_waybar_config(multi, "modules-right"))
+        assert patched_multi[0]["custom/sub"]["modules-right"] == ["image#pokemon"]
+        assert patched_multi[1]["modules-right"] == ["image#pokemon", "clock"]
 
 
 class TestWaybarConfigDiscoveryAndCli:
@@ -307,3 +357,33 @@ class TestWaybarConfigDiscoveryAndCli:
         )
         out = capsys.readouterr().out
         assert "Reloaded Waybar successfully!" in out
+
+    def test_set_waybar_position_writes_atomically_and_preserves_mode(
+        self, tmp_path, monkeypatch
+    ):
+        cfg_file = tmp_path / "config.jsonc"
+        cfg_file.write_text(
+            '{\n  "modules-left": ["workspaces"],\n'
+            '  "modules-right": ["image#pokemon"]\n}\n',
+            encoding="utf-8",
+        )
+        cfg_file.chmod(0o644)
+
+        replaced = []
+        orig_replace = pokebar.os.replace
+
+        def track_replace(src, dst):
+            replaced.append((src, dst))
+            return orig_replace(src, dst)
+
+        monkeypatch.setattr(pokebar.os, "replace", track_replace)
+        pokebar.set_waybar_position(
+            "left", config_path=str(cfg_file), reload_waybar=False
+        )
+        assert len(replaced) == 1
+        assert replaced[0][1] == str(cfg_file.resolve())
+        assert (cfg_file.stat().st_mode & 0o777) == 0o644
+        assert json.loads(cfg_file.read_text(encoding="utf-8")) == {
+            "modules-left": ["image#pokemon", "workspaces"],
+            "modules-right": [],
+        }

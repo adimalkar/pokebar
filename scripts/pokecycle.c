@@ -82,7 +82,10 @@ static int parse_nonneg_int(const char *str, int *out) {
     while (*end == ' ' || *end == '\t') {
         end++;
     }
-    if (*end != '\0' && *end != '\n' && *end != '\r') {
+    if (*end == '\r') {
+        end++;
+    }
+    if (*end != '\0' && *end != '\n') {
         return 0;
     }
     *out = (int)val;

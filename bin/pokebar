@@ -13,6 +13,7 @@ import os
 import random
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,11 @@ def reset_cycler_index():
 def _atomic_write_text(path, content):
     """Write `content` to `path` atomically via a same-directory temp file."""
     parent = os.path.dirname(path) or "."
+    mode = None
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        pass
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -106,6 +112,8 @@ def _atomic_write_text(path, content):
             tmp_path = tmp.name
             tmp.write(content)
             tmp.flush()
+        if mode is not None:
+            os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
         tmp_path = None
     finally:
@@ -138,6 +146,16 @@ def _frame_sort_key(path):
     """Sort frame_<N>.png numerically by frame index."""
     match = re.search(r"frame_(\d+)\.png$", os.path.basename(path))
     return (0, int(match.group(1))) if match else (1, path)
+
+
+def _list_numbered_frames(directory):
+    """Return frame_<N>.png paths in `directory` sorted numerically."""
+    numbered = []
+    for path in glob.glob(os.path.join(directory, "frame_*.png")):
+        match = re.fullmatch(r"frame_(\d+)\.png", os.path.basename(path))
+        if match:
+            numbered.append((int(match.group(1)), path))
+    return [path for _, path in sorted(numbered)]
 
 def extract_frames_pillow(gif_path, out_dir):
     from PIL import Image, ImageSequence
@@ -207,10 +225,7 @@ def extract_gif_frames(gif_path, out_dir, prune_excess=True):
                 last_error = RuntimeError("Extractor produced 0 frames")
                 continue
 
-            extracted = sorted(
-                glob.glob(os.path.join(stage_dir, "frame_*.png")),
-                key=_frame_sort_key,
-            )
+            extracted = _list_numbered_frames(stage_dir)
             if not extracted:
                 last_error = RuntimeError("Extractor produced no frame_*.png files")
                 continue
@@ -248,10 +263,7 @@ def set_pokemon(target):
             print(f"Error: Special sprite directory not found in {ASSETS_DIR}")
             sys.exit(1)
 
-        frames = sorted(
-            glob.glob(os.path.join(special_dir, "frame_*.png")),
-            key=_frame_sort_key,
-        )
+        frames = _list_numbered_frames(special_dir)
         if not frames:
             print(f"Error: No sprite frames found in {special_dir}")
             sys.exit(1)
@@ -276,7 +288,7 @@ def set_pokemon(target):
         print("Set active Pokémon to: Pikachu (Running) [Special 4-Frame Runner]")
         return
 
-    if target.isdigit():
+    if target.isascii() and target.isdigit():
         num = int(target)
         if 1 <= num <= 151:
             poke_id = num
@@ -327,8 +339,9 @@ def get_status():
                 with open(meta_file) as mf:
                     frames = mf.read().strip()
             print(f"Current Pokémon: {name} (ID: #{poke_id}, Frames: {frames})")
-            if str(poke_id).isdigit():
-                num = int(poke_id)
+            poke_id_str = str(poke_id)
+            if poke_id_str.isascii() and poke_id_str.isdigit():
+                num = int(poke_id_str)
                 if 1 <= num <= len(GEN1_POKEMON):
                     return num
             return 25
@@ -415,17 +428,34 @@ def _find_matching_bracket(text, open_pos):
 
 
 def _find_waybar_module_arrays(content):
-    """Locate (group_name, arr_start, arr_end) spans for Waybar module arrays."""
+    """Locate (group_name, arr_start, arr_end) spans for top-level module arrays."""
     arrays = []
+    stack = []
     n = len(content)
     i = 0
     while i < n:
         i = _skip_ws_and_comments(content, i)
         if i >= n:
             break
-        if content[i] == '"':
+        ch = content[i]
+        if ch == "{":
+            stack.append("{")
+            i += 1
+        elif ch == "}":
+            if stack and stack[-1] == "{":
+                stack.pop()
+            i += 1
+        elif ch == "[":
+            stack.append("[")
+            i += 1
+        elif ch == "]":
+            if stack and stack[-1] == "[":
+                stack.pop()
+            i += 1
+        elif ch == '"':
             key, end_pos = _read_json_string(content, i)
-            if key in WAYBAR_GROUPS:
+            in_bar_object = stack == ["{"] or stack == ["[", "{"]
+            if in_bar_object and key in WAYBAR_GROUPS:
                 colon_pos = _skip_ws_and_comments(content, end_pos)
                 if colon_pos < n and content[colon_pos] == ":":
                     val_pos = _skip_ws_and_comments(content, colon_pos + 1)
@@ -677,8 +707,7 @@ def set_waybar_position(pos, config_path=None, reload_waybar=True):
         print(f"Error: Could not find '{group_target}' array in {target_file}")
         sys.exit(1)
 
-    with open(target_file, "w", encoding="utf-8") as f:
-        f.write(new_content)
+    _atomic_write_text(target_file, new_content)
 
     print(f"✓ Moved Pokémon module to '{group_target}' in {target_file}")
     if reload_waybar and shutil.which("waybar") and shutil.which("pkill"):
