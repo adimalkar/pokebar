@@ -23,10 +23,14 @@ strip_trailing_slashes() {
 read_nonneg_int() {
     local file="$1"
     local raw=""
+    local ws=$' \t'
+    local LC_ALL=C
     [ -r "$file" ] || return 1
     IFS= read -r raw < "$file" || true
-    raw="${raw#"${raw%%[![:space:]]*}"}"
-    raw="${raw%"${raw##*[![:space:]]}"}"
+    # Mirror pokecycle.c: allow only ASCII spaces/tabs and at most one trailing CR
+    raw="${raw#"${raw%%[!$ws]*}"}"
+    raw="${raw%$'\r'}"
+    raw="${raw%"${raw##*[!$ws]}"}"
     [[ "$raw" =~ ^[0-9]+$ ]] || return 1
 
     # Strip leading zeros to avoid octal parsing and overflow before bounds check

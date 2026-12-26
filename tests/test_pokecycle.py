@@ -175,6 +175,10 @@ class TestPokecycleFrameStepping:
             "",
             "99999999999999999999\n",
             "2\rgarbage\n",
+            "3\r   \n",
+            "3\r\r\n",
+            "\v3\n",
+            "\f3\n",
         ],
     )
     def test_recovers_from_invalid_state_file(
