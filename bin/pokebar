@@ -74,10 +74,8 @@ def send_notification(title, message, icon_path=None):
             pass
 
 def reset_cycler_index():
-    state_files = [STATE_SHM, STATE_TMP]
     custom_state = os.environ.get("POKEBAR_STATE_FILE")
-    if custom_state and custom_state not in state_files:
-        state_files.append(custom_state)
+    state_files = [custom_state] if custom_state else [STATE_SHM, STATE_TMP]
     for f in state_files:
         if os.path.exists(f):
             try:
@@ -95,11 +93,12 @@ def reset_cycler_index():
 def _atomic_write_text(path, content):
     """Write `content` to `path` atomically via a same-directory temp file."""
     parent = os.path.dirname(path) or "."
-    mode = None
     try:
         mode = stat.S_IMODE(os.stat(path).st_mode)
     except OSError:
-        pass
+        umask = os.umask(0o022)
+        os.umask(umask)
+        mode = 0o666 & ~umask
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -112,8 +111,7 @@ def _atomic_write_text(path, content):
             tmp_path = tmp.name
             tmp.write(content)
             tmp.flush()
-        if mode is not None:
-            os.chmod(tmp_path, mode)
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
         tmp_path = None
     finally:
@@ -124,9 +122,14 @@ def _atomic_write_text(path, content):
                 pass
 
 
+def _glob_frame_files(directory):
+    """Return frame_*.png paths in `directory`, escaping glob metacharacters."""
+    return glob.glob(os.path.join(glob.escape(directory), "frame_*.png"))
+
+
 def _prune_excess_frames(out_dir, keep_count):
     """Remove trailing frame_<N>.png files with index >= `keep_count`."""
-    for old in glob.glob(os.path.join(out_dir, "frame_*.png")):
+    for old in _glob_frame_files(out_dir):
         match = re.search(r"^frame_(\d+)\.png$", os.path.basename(old))
         if match and int(match.group(1)) < keep_count:
             continue
@@ -151,7 +154,7 @@ def _frame_sort_key(path):
 def _list_numbered_frames(directory):
     """Return frame_<N>.png paths in `directory` sorted numerically."""
     numbered = []
-    for path in glob.glob(os.path.join(directory, "frame_*.png")):
+    for path in _glob_frame_files(directory):
         match = re.fullmatch(r"frame_(\d+)\.png", os.path.basename(path))
         if match:
             numbered.append((int(match.group(1)), path))
@@ -178,7 +181,7 @@ def extract_frames_imagemagick(gif_path, out_dir):
     subprocess.run(
         cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
     )
-    frames = glob.glob(os.path.join(out_dir, "frame_*.png"))
+    frames = _glob_frame_files(out_dir)
     return len(frames)
 
 
@@ -188,7 +191,7 @@ def extract_frames_ffmpeg(gif_path, out_dir):
     subprocess.run(
         cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
     )
-    frames = glob.glob(os.path.join(out_dir, "frame_*.png"))
+    frames = _glob_frame_files(out_dir)
     return len(frames)
 
 
@@ -211,7 +214,7 @@ def extract_gif_frames(gif_path, out_dir, prune_excess=True):
     last_error = None
     with tempfile.TemporaryDirectory(dir=out_dir, prefix=".extract_") as stage_dir:
         for extractor in extractors:
-            for stale in glob.glob(os.path.join(stage_dir, "frame_*.png")):
+            for stale in _glob_frame_files(stage_dir):
                 try:
                     os.remove(stale)
                 except OSError:

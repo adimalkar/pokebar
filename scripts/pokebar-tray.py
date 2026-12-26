@@ -38,7 +38,7 @@ def _read_frame_count(current_dir=None):
     try:
         with open(meta_path, encoding="utf-8") as mf:
             raw = mf.readline().strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     if raw.isascii() and raw.isdigit():
         count = int(raw)
@@ -99,7 +99,8 @@ class PokeBuddyWindow(Gtk.Window):
         GLib.timeout_add(self.speed, self.tick)
 
     def load_frames(self):
-        pattern = os.path.join(CURRENT_DIR, "frame_*.png")
+        sig = _current_sprite_signature()
+        pattern = os.path.join(glob.escape(CURRENT_DIR), "frame_*.png")
         frame_limit = _read_frame_count(CURRENT_DIR)
         numbered = []
         for path in glob.glob(pattern):
@@ -122,7 +123,7 @@ class PokeBuddyWindow(Gtk.Window):
             # Fallback
             self.frames = [GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, self.size, self.size)]
         self.idx = 0
-        self._sprite_sig = _current_sprite_signature()
+        self._sprite_sig = sig
         self.image.set_from_pixbuf(self.frames[0])
 
     def _reap_children(self):

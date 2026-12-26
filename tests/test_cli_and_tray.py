@@ -241,12 +241,102 @@ class TestPokebarCliFixes:
         pokebar = load_pokebar_module()
         custom_state = tmp_path / "custom_idx"
         custom_state.write_text("1234\n", encoding="utf-8")
+        shm_state = tmp_path / "shm_idx"
+        tmp_state = tmp_path / "tmp_idx"
+        shm_state.write_text("5\n", encoding="utf-8")
+        tmp_state.write_text("6\n", encoding="utf-8")
         monkeypatch.setenv("POKEBAR_STATE_FILE", str(custom_state))
-        monkeypatch.setattr(pokebar, "STATE_SHM", str(tmp_path / "missing_shm"))
-        monkeypatch.setattr(pokebar, "STATE_TMP", str(tmp_path / "missing_tmp"))
+        monkeypatch.setattr(pokebar, "STATE_SHM", str(shm_state))
+        monkeypatch.setattr(pokebar, "STATE_TMP", str(tmp_state))
 
         pokebar.reset_cycler_index()
         assert custom_state.read_text(encoding="utf-8") == "0\n"
+        assert shm_state.read_text(encoding="utf-8") == "5\n"
+        assert tmp_state.read_text(encoding="utf-8") == "6\n"
+
+    def test_reset_cycler_index_resets_default_state_files_when_no_override(
+        self, tmp_path, monkeypatch
+    ):
+        pokebar = load_pokebar_module()
+        shm_state = tmp_path / "shm_idx"
+        tmp_state = tmp_path / "tmp_idx"
+        shm_state.write_text("12\n", encoding="utf-8")
+        tmp_state.write_text("9\n", encoding="utf-8")
+        monkeypatch.delenv("POKEBAR_STATE_FILE", raising=False)
+        monkeypatch.setattr(pokebar, "STATE_SHM", str(shm_state))
+        monkeypatch.setattr(pokebar, "STATE_TMP", str(tmp_state))
+
+        pokebar.reset_cycler_index()
+        assert shm_state.read_text(encoding="utf-8") == "0\n"
+        assert tmp_state.read_text(encoding="utf-8") == "0\n"
+
+    def test_atomic_write_text_uses_umask_mode_for_new_files(self, tmp_path):
+        pokebar = load_pokebar_module()
+        target = tmp_path / "meta.txt"
+        old_umask = os.umask(0o022)
+        try:
+            pokebar._atomic_write_text(str(target), "4\n")
+        finally:
+            os.umask(old_umask)
+        assert target.read_text(encoding="utf-8") == "4\n"
+        assert (target.stat().st_mode & 0o777) == 0o644
+
+    def test_frame_helpers_handle_glob_metacharacters_in_dir(
+        self, tmp_path, monkeypatch
+    ):
+        pokebar = load_pokebar_module()
+        weird_dir = tmp_path / "bar[1]" / "current"
+        weird_dir.mkdir(parents=True)
+        for idx in range(3):
+            (weird_dir / f"frame_{idx}.png").write_bytes(f"f{idx}".encode("ascii"))
+
+        listed = pokebar._list_numbered_frames(str(weird_dir))
+        assert listed == [str(weird_dir / f"frame_{idx}.png") for idx in range(3)]
+
+        def produce_frames(gif_path, stage_dir):
+            (Path(stage_dir) / "frame_0.png").write_bytes(b"new0")
+            (Path(stage_dir) / "frame_1.png").write_bytes(b"new1")
+            return 2
+
+        monkeypatch.setattr(pokebar, "extract_frames_pillow", produce_frames)
+        monkeypatch.setattr(
+            pokebar.importlib.util, "find_spec", lambda name: object()
+        )
+        monkeypatch.setattr(pokebar.shutil, "which", lambda tool: None)
+
+        count = pokebar.extract_gif_frames(str(PIKACHU_GIF), str(weird_dir))
+        assert count == 2
+        assert sorted(p.name for p in weird_dir.iterdir()) == [
+            "frame_0.png",
+            "frame_1.png",
+        ]
+        assert (weird_dir / "frame_0.png").read_bytes() == b"new0"
+        assert (weird_dir / "frame_1.png").read_bytes() == b"new1"
+
+    def test_pikachu_run_works_with_glob_metacharacters_in_paths(
+        self, tmp_path, monkeypatch
+    ):
+        pokebar = load_pokebar_module()
+        assets_dir = tmp_path / "assets[test]"
+        special_dir = assets_dir / "special" / "pikachu-run"
+        special_dir.mkdir(parents=True)
+        (special_dir / "frame_0.png").write_bytes(b"s0")
+        (special_dir / "frame_1.png").write_bytes(b"s1")
+        current_dir = tmp_path / "current[1]"
+
+        monkeypatch.setattr(pokebar, "ASSETS_DIR", str(assets_dir))
+        monkeypatch.setattr(pokebar, "CURRENT_DIR", str(current_dir))
+        monkeypatch.setattr(pokebar, "send_notification", lambda *args: None)
+        monkeypatch.setattr(pokebar, "reset_cycler_index", lambda: None)
+
+        pokebar.set_pokemon("pikachu-run")
+        assert (current_dir / "meta.txt").read_text(encoding="utf-8") == "2\n"
+        assert sorted(p.name for p in current_dir.iterdir()) == [
+            "frame_0.png",
+            "frame_1.png",
+            "info.txt",
+            "meta.txt",
+        ]
 
     def test_pokebar_current_dir_override_and_corrupt_info_handling(
         self, tmp_path
@@ -696,3 +786,54 @@ class TestPokebarTray:
         with pytest.raises(SystemExit) as exc:
             tray.main()
         assert exc.value.code == 2
+
+    def test_load_frames_handles_glob_metacharacters_and_corrupt_meta(
+        self, tmp_path, monkeypatch
+    ):
+        current_dir = tmp_path / "tray[1]" / "current"
+        current_dir.mkdir(parents=True)
+        for idx in range(3):
+            (current_dir / f"frame_{idx}.png").write_bytes(b"png")
+        (current_dir / "meta.txt").write_bytes(b"\xff\xfe\n")
+        (current_dir / "info.txt").write_text("Mew\n151\n", encoding="utf-8")
+
+        monkeypatch.setenv("POKEBAR_CURRENT_DIR", str(current_dir))
+        tray = load_tray_module(monkeypatch)
+
+        assert tray._read_frame_count(str(current_dir)) is None
+        win = tray.PokeBuddyWindow(size=32, speed=100, x_pos=0, y_pos=0)
+        assert [frame[1] for frame in win.frames] == [
+            str(current_dir / f"frame_{idx}.png") for idx in range(3)
+        ]
+
+    def test_load_frames_captures_sprite_sig_before_reading_frames(
+        self, tmp_path, monkeypatch
+    ):
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        (current_dir / "frame_0.png").write_bytes(b"png")
+        meta = current_dir / "meta.txt"
+        meta.write_text("1\n", encoding="utf-8")
+        info = current_dir / "info.txt"
+        info.write_text("Pikachu\n25\n", encoding="utf-8")
+
+        monkeypatch.setenv("POKEBAR_CURRENT_DIR", str(current_dir))
+        tray = load_tray_module(monkeypatch)
+        win = tray.PokeBuddyWindow(size=32, speed=100, x_pos=0, y_pos=0)
+
+        orig_read_count = tray._read_frame_count
+
+        def mutate_during_load(path):
+            count = orig_read_count(path)
+            (current_dir / "frame_1.png").write_bytes(b"png")
+            tmp_meta = current_dir / ".meta.tmp"
+            tmp_meta.write_text("2\n", encoding="utf-8")
+            os.replace(tmp_meta, meta)
+            return count
+
+        monkeypatch.setattr(tray, "_read_frame_count", mutate_during_load)
+        win.load_frames()
+        # Next tick must notice the concurrent swap instead of masking it
+        monkeypatch.setattr(tray, "_read_frame_count", orig_read_count)
+        assert win.tick() is True
+        assert len(win.frames) == 2
