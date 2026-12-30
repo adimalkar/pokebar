@@ -604,6 +604,44 @@ class TestPokebarCliFixes:
             "meta.txt",
         ]
 
+    def test_status_and_interact_handle_corrupt_utf8_metadata(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        pokebar = load_pokebar_module()
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        (current_dir / "info.txt").write_bytes(b"\xff\xfe\n")
+        (current_dir / "meta.txt").write_bytes(b"\xff\xfe\n")
+        monkeypatch.setattr(pokebar, "CURRENT_DIR", str(current_dir))
+        monkeypatch.setattr(pokebar, "send_notification", lambda *args: None)
+
+        assert pokebar.get_status() == 25
+        status_out = capsys.readouterr().out
+        assert "Unknown" in status_out
+        assert "Frames: ?" in status_out
+
+        pokebar.interact()
+        assert "Pokemon:" in capsys.readouterr().out
+
+        # Valid info.txt with corrupt meta.txt preserves name and ID
+        (current_dir / "info.txt").write_text("Mew\n151\n", encoding="utf-8")
+        assert pokebar.get_status() == 151
+        status_out = capsys.readouterr().out
+        assert "Mew (ID: #151, Frames: ?)" in status_out
+
+    def test_list_numbered_frames_ignores_directories(self, tmp_path):
+        pokebar = load_pokebar_module()
+        frame_dir = tmp_path / "frames"
+        frame_dir.mkdir()
+        (frame_dir / "frame_0.png").write_bytes(b"png")
+        (frame_dir / "frame_1.png").mkdir()
+        (frame_dir / "frame_2.png").write_bytes(b"png")
+
+        assert pokebar._list_numbered_frames(str(frame_dir)) == [
+            str(frame_dir / "frame_0.png"),
+            str(frame_dir / "frame_2.png"),
+        ]
+
 
 class TestPokebarTray:
     def test_loads_frames_in_numeric_order_and_hot_reloads(
@@ -837,3 +875,22 @@ class TestPokebarTray:
         monkeypatch.setattr(tray, "_read_frame_count", orig_read_count)
         assert win.tick() is True
         assert len(win.frames) == 2
+
+    def test_load_frames_ignores_frame_named_directories(
+        self, tmp_path, monkeypatch
+    ):
+        current_dir = tmp_path / "current"
+        current_dir.mkdir()
+        (current_dir / "frame_0.png").write_bytes(b"png")
+        (current_dir / "frame_1.png").mkdir()
+        (current_dir / "frame_2.png").write_bytes(b"png")
+        (current_dir / "meta.txt").write_text("3\n", encoding="utf-8")
+        (current_dir / "info.txt").write_text("Mew\n151\n", encoding="utf-8")
+
+        monkeypatch.setenv("POKEBAR_CURRENT_DIR", str(current_dir))
+        tray = load_tray_module(monkeypatch)
+        win = tray.PokeBuddyWindow(size=32, speed=100, x_pos=0, y_pos=0)
+        assert [frame[1] for frame in win.frames] == [
+            str(current_dir / "frame_0.png"),
+            str(current_dir / "frame_2.png"),
+        ]

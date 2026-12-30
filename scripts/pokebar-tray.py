@@ -105,7 +105,7 @@ class PokeBuddyWindow(Gtk.Window):
         numbered = []
         for path in glob.glob(pattern):
             match = re.fullmatch(r"frame_(\d+)\.png", os.path.basename(path))
-            if not match:
+            if not match or not os.path.isfile(path):
                 continue
             idx = int(match.group(1))
             if frame_limit is not None and idx >= frame_limit:

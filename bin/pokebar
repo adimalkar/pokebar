@@ -151,12 +151,21 @@ def _frame_sort_key(path):
     return (0, int(match.group(1))) if match else (1, path)
 
 
+def _read_text_file(path):
+    """Read UTF-8 text from `path`, returning None on I/O or decode failure."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def _list_numbered_frames(directory):
-    """Return frame_<N>.png paths in `directory` sorted numerically."""
+    """Return frame_<N>.png file paths in `directory` sorted numerically."""
     numbered = []
     for path in _glob_frame_files(directory):
         match = re.fullmatch(r"frame_(\d+)\.png", os.path.basename(path))
-        if match:
+        if match and os.path.isfile(path):
             numbered.append((int(match.group(1)), path))
     return [path for _, path in sorted(numbered)]
 
@@ -333,21 +342,26 @@ def get_status():
     info_file = os.path.join(CURRENT_DIR, "info.txt")
     meta_file = os.path.join(CURRENT_DIR, "meta.txt")
     if os.path.exists(info_file):
-        with open(info_file) as f:
-            lines = [line.strip() for line in f.readlines() if line.strip()]
-            name = lines[0] if len(lines) > 0 else "Unknown"
-            poke_id = lines[1] if len(lines) > 1 else "?"
-            frames = "?"
-            if os.path.exists(meta_file):
-                with open(meta_file) as mf:
-                    frames = mf.read().strip()
-            print(f"Current Pokémon: {name} (ID: #{poke_id}, Frames: {frames})")
-            poke_id_str = str(poke_id)
-            if poke_id_str.isascii() and poke_id_str.isdigit():
-                num = int(poke_id_str)
-                if 1 <= num <= len(GEN1_POKEMON):
-                    return num
-            return 25
+        info_text = _read_text_file(info_file)
+        lines = (
+            [line.strip() for line in info_text.splitlines() if line.strip()]
+            if info_text is not None
+            else []
+        )
+        name = lines[0] if len(lines) > 0 else "Unknown"
+        poke_id = lines[1] if len(lines) > 1 else "?"
+        frames = "?"
+        if os.path.exists(meta_file):
+            meta_text = _read_text_file(meta_file)
+            if meta_text is not None:
+                frames = meta_text.strip()
+        print(f"Current Pokémon: {name} (ID: #{poke_id}, Frames: {frames})")
+        poke_id_str = str(poke_id)
+        if poke_id_str.isascii() and poke_id_str.isdigit():
+            num = int(poke_id_str)
+            if 1 <= num <= len(GEN1_POKEMON):
+                return num
+        return 25
     else:
         print("No active Pokémon configured yet. Run 'pokebar set pikachu'.")
         return None
@@ -560,7 +574,11 @@ def _remove_array_item(content, items, idx):
             updated = updated[:prev_comma] + updated[prev_comma + 1 :]
         return updated
 
-    if prev_comma is not None and "\n" not in content[prev_comma:item_start]:
+    if (
+        prev_comma is not None
+        and "\n" not in content[prev_comma:item_start]
+        and content[prev_comma + 1 : item_start].strip(" \t") == ""
+    ):
         return content[:prev_comma] + content[item_end:]
 
     updated = content[:item_start] + content[item_end:]
@@ -581,7 +599,9 @@ def find_waybar_position(content):
 def _detect_empty_array_indent(content, arr_start, arr_end):
     """Choose indentation for inserting into an empty multiline array."""
     close_line_start = content.rfind("\n", arr_start, arr_end) + 1
-    close_indent = content[close_line_start:arr_end]
+    raw_prefix = content[close_line_start:arr_end]
+    ws_match = re.match(r"[ \t]*", raw_prefix)
+    close_indent = ws_match.group(0) if ws_match else ""
     if close_indent and all(c == " " for c in close_indent):
         return close_indent + ("  " if len(close_indent) == 2 else "    ")
     if close_indent:
@@ -740,8 +760,9 @@ def interact():
     first_frame = os.path.join(CURRENT_DIR, "frame_0.png")
     name = "Pokemon"
     if os.path.exists(info_file):
-        with open(info_file) as f:
-            lines = [line.strip() for line in f.readlines() if line.strip()]
+        info_text = _read_text_file(info_file)
+        if info_text is not None:
+            lines = [line.strip() for line in info_text.splitlines() if line.strip()]
             if lines:
                 name = lines[0]
     

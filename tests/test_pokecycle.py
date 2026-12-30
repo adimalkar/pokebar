@@ -179,6 +179,7 @@ class TestPokecycleFrameStepping:
             "3\r\r\n",
             "\v3\n",
             "\f3\n",
+            "5\x00abc\n",
         ],
     )
     def test_recovers_from_invalid_state_file(
@@ -301,6 +302,7 @@ class TestPokecycleDirectoryAndMetaResolution:
             "abc\n",
             "99999999999999999999\n",
             "6\rfoo\n",
+            "5\x00abc\n",
         ],
     )
     def test_counts_frames_when_meta_missing_or_invalid(
