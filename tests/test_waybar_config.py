@@ -236,6 +236,32 @@ class TestPatchWaybarConfig:
         assert patched_multi[0]["custom/sub"]["modules-right"] == ["image#pokemon"]
         assert patched_multi[1]["modules-right"] == ["image#pokemon", "clock"]
 
+    def test_insert_into_empty_array_with_block_comment_before_close(self):
+        cfg = """{
+    "modules-left": ["image#pokemon"],
+    "modules-center": [
+        /* empty
+        */ ]
+}"""
+        patched = pokebar.patch_waybar_config(cfg, "modules-center")
+        assert '        /* empty\n        */ ]' in patched
+        assert '*/ \t"image#pokemon"' not in patched
+        assert '            "image#pokemon"\n' in patched
+        assert pokebar.find_waybar_position(patched) == "modules-center"
+
+    def test_remove_last_item_preserves_inline_block_comment(self):
+        cfg = """{
+    "modules-left": ["workspaces"],
+    "modules-right": ["clock", /* keep */ "image#pokemon"]
+}"""
+        patched = pokebar.patch_waybar_config(cfg, "modules-left")
+        assert "/* keep */" in patched
+        assert pokebar.find_waybar_position(patched) == "modules-left"
+        stripped = patched.replace("/* keep */", "")
+        parsed = json.loads(stripped)
+        assert parsed["modules-left"] == ["image#pokemon", "workspaces"]
+        assert parsed["modules-right"] == ["clock"]
+
 
 class TestWaybarConfigDiscoveryAndCli:
     def test_set_and_get_waybar_position_with_xdg_config_home(

@@ -116,9 +116,14 @@ static int read_total_frames(const char *current_dir) {
     FILE *mf = fopen(meta_path, "r");
     if (mf) {
         char buf[64];
-        if (fgets(buf, sizeof(buf), mf) != NULL) {
+        size_t nread = fread(buf, 1, sizeof(buf) - 1, mf);
+        if (nread > 0) {
+            buf[nread] = '\0';
+            char *nl = memchr(buf, '\n', nread);
+            size_t line_len = nl ? (size_t)(nl - buf) : nread;
             int parsed = 0;
-            if (parse_nonneg_int(buf, &parsed) && parsed > 0) {
+            if (memchr(buf, '\0', line_len) == NULL &&
+                parse_nonneg_int(buf, &parsed) && parsed > 0) {
                 total_frames = parsed;
             }
         }
@@ -182,7 +187,9 @@ int main(void) {
         } while (nread < 0 && errno == EINTR);
         if (nread > 0) {
             buf[nread] = '\0';
-            if (!parse_nonneg_int(buf, &idx)) {
+            char *nl = memchr(buf, '\n', (size_t)nread);
+            size_t line_len = nl ? (size_t)(nl - buf) : (size_t)nread;
+            if (memchr(buf, '\0', line_len) != NULL || !parse_nonneg_int(buf, &idx)) {
                 idx = 0;
             }
         }
